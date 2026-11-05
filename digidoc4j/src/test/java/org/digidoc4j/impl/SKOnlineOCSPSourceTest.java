@@ -72,9 +72,9 @@ class SKOnlineOCSPSourceTest extends AbstractTest {
   @Test
   void getValidCertificateOCSPToken() throws CertificateEncodingException {
     CommonOCSPCertificateSource certificateSource = new CommonOCSPCertificateSource();
-    certificateSource.addCertificate(new CertificateToken(openX509Certificate(Paths.get("src/test/resources/testFiles/certs/TESTofEECertificationCentreRootCA.crt"))));
+    certificateSource.addCertificate(new CertificateToken(openX509Certificate(Paths.get("src/test/resources/testFiles/certs/TEST_of_ESTEID-SK_2015.pem.crt"))));
 
-    X509Certificate subjectCertificate = openX509Certificate(Paths.get("src/test/resources/testFiles/certs/TEST_of_ESTEID-SK_2015.pem.crt"));
+    X509Certificate subjectCertificate = openX509Certificate(Paths.get("src/test/resources/testFiles/certs/sign_RSA_from_TEST_of_ESTEIDSK2015.pem"));
     CertificateToken issuerCertificateToken = getIssuerCertificateToken(subjectCertificate, certificateSource);
 
     SKOnlineOCSPSource ocspSource = constructOCSPSource();
