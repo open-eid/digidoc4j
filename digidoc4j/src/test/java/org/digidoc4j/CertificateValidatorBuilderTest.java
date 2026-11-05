@@ -54,8 +54,8 @@ class CertificateValidatorBuilderTest extends AbstractTest {
   @Test
   void validate_WhenCertificateStatusIsGood_NothingIsThrown() {
     CertificateValidator validator = new CertificateValidatorBuilder().withConfiguration(configuration).build();
-    validator.getCertificateSource().addCertificate(openCertificateToken("src/test/resources/testFiles/certs/TESTofEECertificationCentreRootCA.crt"));
-    X509Certificate certificateToTest = openX509Certificate("src/test/resources/testFiles/certs/TEST_of_ESTEID-SK_2015.pem.crt");
+    validator.getCertificateSource().addCertificate(openCertificateToken("src/test/resources/testFiles/certs/TEST_of_ESTEID-SK_2015.pem.crt"));
+    X509Certificate certificateToTest = openX509Certificate("src/test/resources/testFiles/certs/sign_RSA_from_TEST_of_ESTEIDSK2015.pem");
 
     validator.validate(certificateToTest);
   }
