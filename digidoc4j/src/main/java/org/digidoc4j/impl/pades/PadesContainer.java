@@ -21,6 +21,7 @@ import eu.europa.esig.dss.pdf.pdfbox.PdfBoxDefaultObjectFactory;
 import eu.europa.esig.dss.simplereport.SimpleReport;
 import eu.europa.esig.dss.simplereport.jaxb.XmlMessage;
 import eu.europa.esig.dss.simplereport.jaxb.XmlTimestamp;
+import eu.europa.esig.dss.spi.policy.SignaturePolicyProvider;
 import eu.europa.esig.dss.spi.validation.CertificateVerifier;
 import eu.europa.esig.dss.validation.SignedDocumentValidator;
 import eu.europa.esig.dss.validation.reports.Reports;
@@ -157,6 +158,8 @@ public class PadesContainer extends PdfBoxDefaultObjectFactory implements Contai
     }
     SignedDocumentValidator validator = new PDFDocumentValidator(document);
     validator.setCertificateVerifier(createCertificateVerifier());
+    // Signature policy provider without a data loader, in order to prevent signature policies from being fetched online
+    validator.setSignaturePolicyProvider(new SignaturePolicyProvider());
     Reports reports = validator.validateDocument(this.getClass().getClassLoader().getResourceAsStream(this.configuration.getValidationPolicy()));
     SimpleReport simpleReport = reports.getSimpleReport();
     PadesContainerValidationResult result = new PadesContainerValidationResult(simpleReport);
