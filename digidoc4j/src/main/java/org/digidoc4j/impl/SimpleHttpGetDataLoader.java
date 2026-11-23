@@ -11,20 +11,44 @@
 package org.digidoc4j.impl;
 
 import eu.europa.esig.dss.spi.client.http.DataLoader;
-import eu.europa.esig.dss.utils.Utils;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.impl.routing.SystemDefaultRoutePlanner;
+import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
+import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.io.Closer;
+import org.apache.hc.core5.util.TimeValue;
+import org.apache.hc.core5.util.Timeout;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A simple data loader that supports HTTP GET methods and redirects with protocol change.
@@ -44,7 +68,22 @@ class SimpleHttpGetDataLoader implements DataLoader {
   private static final String[] ALLOWED_PROTOCOLS = {"http", "https"};
   private static final String REDIRECT_URL_HEADER = "Location";
   private static final String USER_AGENT_HEADER = "User-Agent";
-  private static final String REQUEST_METHOD = "GET";
+  private static final String LEGAL_URI_PATH_AND_QUERY_SYMBOLS = "-._~!$&'()*+,;=:@/?";
+  private static final int BUFFER_SIZE = 8192;
+  private static final TimeValue MAX_IDLE_CONNECTION_TIME = TimeValue.ofSeconds(5);
+  private static final TimeValue VALIDATE_CONNECTION_AFTER_INACTIVITY = TimeValue.ofSeconds(1);
+
+  /**
+   * HTTP clients shared by all instances of this data loader, so that connections are reused across requests, like
+   * HttpURLConnection does. Keyed by connect timeout, as unlike the other settings, it cannot be set per request.
+   */
+  private static final ConcurrentMap<Integer, SharedHttpClient> SHARED_HTTP_CLIENTS = new ConcurrentHashMap<>();
+
+  /**
+   * Closes idle pooled connections. A single daemon thread is started on demand and stops after being idle for a
+   * while, so no thread is left running when there is nothing to do.
+   */
+  private static final ScheduledThreadPoolExecutor SCHEDULER = createScheduler();
 
   private String userAgent = null;
   private int followRedirects = 0;
@@ -169,58 +208,94 @@ class SimpleHttpGetDataLoader implements DataLoader {
   }
 
   protected byte[] request(String url, boolean refresh) {
-    HttpURLConnection connection = null;
+    SharedHttpClient sharedHttpClient = SHARED_HTTP_CLIENTS.computeIfAbsent(connectTimeout, SharedHttpClient::new);
     try {
-      connection = openAndConfigureConnection(getHttpUrl(url, Optional.empty()), refresh);
-      if (followRedirects > 0) {
-        connection = followRedirects(connection, refresh);
-      }
-      return readFromConnection(connection);
+      return request(sharedHttpClient.httpClient, getHttpUrl(url, Optional.empty()));
     } catch (IOException e) {
       throw new IllegalStateException("Failed to read from '" + url + "': " + e.getMessage(), e);
     } finally {
-      if (connection != null) connection.disconnect();
+      // The connection may have been returned to the pool, so make sure it is closed if it is not reused
+      sharedHttpClient.scheduleIdleConnectionCleanup();
     }
   }
 
-  private HttpURLConnection openAndConfigureConnection(URL url, boolean refresh) throws IOException {
-    HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+  private byte[] request(CloseableHttpClient httpClient, URL url) throws IOException {
+    for (int redirects = 0; ; ++redirects) {
+      HttpGet request = createRequest(url);
+      ClassicHttpResponse response = httpClient.executeOpen(null, request, null);
+      // Closing a response that has not been read completely would read the rest of it in order to reuse the
+      // connection, so the connection is discarded instead, unless there is nothing left to read
+      boolean discardConnection = true;
+      try {
+        int httpStatus = response.getCode();
+        if (redirects < followRedirects && shouldRedirect(httpStatus)) {
+          Header redirectUrl = response.getLastHeader(REDIRECT_URL_HEADER);
+          if (redirectUrl == null || StringUtils.isBlank(redirectUrl.getValue())) {
+            LOGGER.warn("Received HTTP {} from '{}', but no redirect URL provided", httpStatus, url);
+          } else {
+            LOGGER.debug("Received HTTP {} from '{}', redirecting to '{}'", httpStatus, url, redirectUrl.getValue());
+            url = getHttpUrl(redirectUrl.getValue(), Optional.of(url));
+            discardConnection = response.getEntity() != null && response.getEntity().getContentLength() != 0L;
+            continue;
+          }
+        }
+        byte[] body = readFromResponse(response, url);
+        discardConnection = false;
+        return body;
+      } finally {
+        if (discardConnection) {
+          request.cancel();
+        }
+        Closer.closeQuietly(response);
+      }
+    }
+  }
 
-    connection.setDoInput(true);
-    connection.setUseCaches(!refresh);
-    connection.setRequestMethod(REQUEST_METHOD);
-    connection.setInstanceFollowRedirects(false);
-    connection.setConnectTimeout(connectTimeout);
-    connection.setReadTimeout(readTimeout);
-
+  private HttpGet createRequest(URL url) {
+    HttpGet request = new HttpGet(toRequestUri(url));
     if (StringUtils.isNotBlank(userAgent)) {
-      connection.setRequestProperty(USER_AGENT_HEADER, userAgent);
+      request.setHeader(USER_AGENT_HEADER, userAgent);
     }
-
-    connection.connect();
-
-    return connection;
+    request.setConfig(RequestConfig.custom().setResponseTimeout(Timeout.ofMilliseconds(readTimeout)).build());
+    return request;
   }
 
-  private HttpURLConnection followRedirects(HttpURLConnection connection, boolean refresh) throws IOException {
-    for (int httpStatus, i = 0; i < followRedirects && shouldRedirect(httpStatus = connection.getResponseCode()); ++i) {
-      String redirectUrl = connection.getHeaderField(REDIRECT_URL_HEADER);
-      if (StringUtils.isBlank(redirectUrl)) {
-        LOGGER.warn("Received HTTP {} from '{}', but no redirect URL provided", httpStatus, connection.getURL().toString());
-        return connection;
-      }
-
-      URL baseUrl = connection.getURL();
-      connection.disconnect();
-
-      if (LOGGER.isDebugEnabled()) {
-        LOGGER.debug("Received HTTP {} from '{}', redirecting to '{}'", httpStatus, connection.getURL().toString(), redirectUrl);
-      }
-
-      connection = openAndConfigureConnection(getHttpUrl(redirectUrl, Optional.of(baseUrl)), refresh);
+  /**
+   * Converts the URL into a request URI the way HttpURLConnection sends it: existing percent-encoded octets are kept
+   * as they are, and only characters that are illegal in a URI (e.g. spaces) are percent-encoded. The single-argument
+   * URI constructor is used, as it also accepts host names that are not strictly valid (e.g. containing underscores).
+   */
+  static URI toRequestUri(URL url) {
+    StringBuilder uri = new StringBuilder(url.getProtocol()).append("://").append(url.getHost());
+    if (url.getPort() != -1) {
+      uri.append(':').append(url.getPort());
     }
+    byte[] file = url.getFile().getBytes(StandardCharsets.UTF_8);
+    for (int i = 0; i < file.length; ++i) {
+      int octet = file[i] & 0xFF;
+      if (octet == '%' ? isPercentEncodedOctet(file, i) : isLegalUriCharacter(octet)) {
+        uri.append((char) octet);
+      } else {
+        uri.append('%').append(Character.toUpperCase(Character.forDigit(octet >> 4, 16)))
+                .append(Character.toUpperCase(Character.forDigit(octet & 0xF, 16)));
+      }
+    }
+    try {
+      return new URI(uri.toString());
+    } catch (URISyntaxException e) {
+      throw new IllegalStateException("Invalid URL: " + url, e);
+    }
+  }
 
-    return connection;
+  private static boolean isPercentEncodedOctet(byte[] bytes, int percentIndex) {
+    return percentIndex + 2 < bytes.length
+            && Character.digit(bytes[percentIndex + 1], 16) >= 0
+            && Character.digit(bytes[percentIndex + 2], 16) >= 0;
+  }
+
+  private static boolean isLegalUriCharacter(int octet) {
+    return (octet >= 'a' && octet <= 'z') || (octet >= 'A' && octet <= 'Z') || (octet >= '0' && octet <= '9')
+            || LEGAL_URI_PATH_AND_QUERY_SYMBOLS.indexOf(octet) >= 0;
   }
 
   private static URL getHttpUrl(String urlString, Optional<URL> base) {
@@ -245,32 +320,56 @@ class SimpleHttpGetDataLoader implements DataLoader {
     throw new IllegalStateException("Unsupported protocol: " + url.getProtocol());
   }
 
-  private static byte[] readFromConnection(HttpURLConnection connection) throws IOException {
-    long contentLength = connection.getContentLengthLong();
-    if (contentLength > Integer.MAX_VALUE) {
-      throw new IllegalStateException("Unsupported Content-Length: " + contentLength);
+  private byte[] readFromResponse(ClassicHttpResponse response, URL url) throws IOException {
+    int httpStatus = response.getCode();
+    // Report errors in the same way as HttpURLConnection, which this data loader was originally built on
+    if (httpStatus == HttpURLConnection.HTTP_NOT_FOUND || httpStatus == HttpURLConnection.HTTP_GONE) {
+      throw new FileNotFoundException(url.toString());
+    } else if (httpStatus >= HttpURLConnection.HTTP_BAD_REQUEST) {
+      throw new IOException("Server returned HTTP response code: " + httpStatus + " for URL: " + url);
     }
 
-    try (InputStream in = connection.getInputStream()) {
-      if (contentLength >= 0L) {
-        LOGGER.debug("Reading response of specific size: {}", contentLength);
-        return readFromInputStream(in, (int) contentLength);
-      } else {
-        LOGGER.debug("Reading response of unspecified size");
-        return Utils.toByteArray(in);
-      }
+    HttpEntity entity = response.getEntity();
+    if (entity == null) {
+      // A response that cannot have a body, e.g. 304 Not Modified
+      return new byte[0];
     }
+    long contentLength = entity.getContentLength();
+    if (contentLength >= 0L) {
+      LOGGER.debug("Reading response of specific size: {}", contentLength);
+      if (contentLength > Integer.MAX_VALUE) {
+        throw new IOException("Unsupported Content-Length: " + contentLength);
+      }
+    } else {
+      LOGGER.debug("Reading response of unspecified size");
+    }
+    // Not closed here, as closing would read the rest of the response body; it is discarded with the response instead
+    return readFromInputStream(entity.getContent(), contentLength);
   }
 
-  private static byte[] readFromInputStream(InputStream in, int length) throws IOException {
-    byte[] bytes = new byte[length];
-    int read = in.read(bytes, 0, length);
+  /**
+   * Reads the response body, up to the specified content length if it is known (non-negative), or until the end of
+   * the stream otherwise. The content length declared by the server is not trusted for preallocating memory: the
+   * buffer grows only as data actually arrives.
+   */
+  private byte[] readFromInputStream(InputStream in, long contentLength) throws IOException {
+    boolean lengthKnown = contentLength >= 0L;
+    ByteArrayOutputStream out = new ByteArrayOutputStream(lengthKnown ? (int) Math.min(contentLength, BUFFER_SIZE) : BUFFER_SIZE);
+    byte[] buffer = new byte[BUFFER_SIZE];
+    long remaining = lengthKnown ? contentLength : Long.MAX_VALUE;
 
-    if (read == length) {
-      return bytes;
-    } else {
-      throw new EOFException("Unexpected end of stream");
+    while (remaining > 0L) {
+      int read = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+      if (read < 0) {
+        if (lengthKnown) {
+          throw new EOFException("Unexpected end of stream");
+        }
+        break;
+      }
+      out.write(buffer, 0, read);
+      remaining -= read;
     }
+    return out.toByteArray();
   }
 
   private static boolean shouldRedirect(int httpStatus) {
@@ -280,4 +379,71 @@ class SimpleHttpGetDataLoader implements DataLoader {
     return false;
   }
 
+  private static ScheduledThreadPoolExecutor createScheduler() {
+    ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1, runnable -> {
+      Thread thread = new Thread(runnable, "dd4j-aia-loader-scheduler");
+      thread.setDaemon(true);
+      // The thread is shared and long-lived, so it must not retain the class loader of whoever created it
+      thread.setContextClassLoader(null);
+      return thread;
+    });
+    scheduler.setKeepAliveTime(30, TimeUnit.SECONDS);
+    scheduler.allowCoreThreadTimeOut(true);
+    scheduler.setRemoveOnCancelPolicy(true);
+    return scheduler;
+  }
+
+  /**
+   * An HTTP client with a connection pool. The proxy and TLS settings are taken from the JVM defaults and system
+   * properties at the time of each connection, like {@link HttpURLConnection} does.
+   * The pool does not limit the number of connections, so that slow servers cannot exhaust it.
+   */
+  private static final class SharedHttpClient {
+
+    private final PoolingHttpClientConnectionManager connectionManager;
+    private final CloseableHttpClient httpClient;
+    private final AtomicBoolean idleConnectionCleanupScheduled = new AtomicBoolean();
+
+    SharedHttpClient(int connectTimeout) {
+      connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
+              .setTlsSocketStrategy((socket, target, port, attachment, context) ->
+                      DefaultClientTlsStrategy.createSystemDefault().upgrade(socket, target, port, attachment, context))
+              .setDefaultConnectionConfig(ConnectionConfig.custom()
+                      .setConnectTimeout(Timeout.ofMilliseconds(connectTimeout))
+                      // Requests are not retried, so check that a reused connection has not been closed by the server
+                      .setValidateAfterInactivity(VALIDATE_CONNECTION_AFTER_INACTIVITY)
+                      .build())
+              .setMaxConnTotal(Integer.MAX_VALUE)
+              .setMaxConnPerRoute(Integer.MAX_VALUE)
+              .build();
+      httpClient = HttpClients.custom()
+              .useSystemProperties()
+              .setRoutePlanner(new SystemDefaultRoutePlanner(null)) // Uses the default proxy selector of the moment
+              .setConnectionManager(connectionManager)
+              .disableRedirectHandling() // Redirects are followed manually, only to allowed protocols
+              .disableAutomaticRetries()
+              .disableContentCompression() // The response is returned as received
+              .disableCookieManagement()
+              .build();
+    }
+
+    /**
+     * Closes the pooled connections that have been idle for too long, and keeps doing so periodically for as long as
+     * there are pooled connections left. At most one cleanup is scheduled at a time.
+     */
+    private void scheduleIdleConnectionCleanup() {
+      if (idleConnectionCleanupScheduled.compareAndSet(false, true)) {
+        SCHEDULER.schedule(this::closeIdleConnections,
+                MAX_IDLE_CONNECTION_TIME.getDuration(), MAX_IDLE_CONNECTION_TIME.getTimeUnit());
+      }
+    }
+
+    private void closeIdleConnections() {
+      idleConnectionCleanupScheduled.set(false);
+      connectionManager.closeIdle(MAX_IDLE_CONNECTION_TIME);
+      if (connectionManager.getTotalStats().getAvailable() > 0) {
+        scheduleIdleConnectionCleanup();
+      }
+    }
+  }
 }

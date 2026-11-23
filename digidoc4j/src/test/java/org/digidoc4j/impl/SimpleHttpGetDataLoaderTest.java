@@ -19,6 +19,7 @@ import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import eu.europa.esig.dss.model.x509.CertificateToken;
 import eu.europa.esig.dss.spi.DSSUtils;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
 import org.hamcrest.Matcher;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
@@ -31,12 +32,24 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.zip.GZIPOutputStream;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
@@ -45,6 +58,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -118,9 +132,45 @@ class SimpleHttpGetDataLoaderTest {
       createDataLoader(0).request(wireMock.url(REQUEST_PATH), true);
       fail("Should have thrown an exception");
     } catch (Exception ex) {
-      assertEquals("Unsupported Content-Length: " + (Integer.MAX_VALUE + 1L), ex.getMessage());
+      assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH) + "': Unsupported Content-Length: " + (Integer.MAX_VALUE + 1L), ex.getMessage());
     }
     wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldReturnResponseBytesOnHttp200_ContentLengthHeaderAndResponseDeliveredInChunks() {
+    byte[] mockResponse = new byte[64 * 1024];
+    Arrays.fill(mockResponse, (byte) 7);
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Length", Integer.toString(mockResponse.length)).withBody(mockResponse)
+            .withChunkedDribbleDelay(8, 200)));
+    byte[] response = createDataLoader(0).request(wireMock.url(REQUEST_PATH), true);
+    assertArrayEquals(mockResponse, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+    assertLogInOrder(
+            Matchers.equalTo("Reading response of specific size: " + mockResponse.length)
+    );
+  }
+
+  @Test
+  void requestShouldFailWithoutPreallocatingOnHttp200_HugeContentLengthHeader() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Length", Integer.toString(Integer.MAX_VALUE)).withBody(new byte[1])));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
+    assertTruncatedResponseFailure(wireMock.url(REQUEST_PATH), exception);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldFailOnHttp200_ContentLengthHeaderLargerThanActualResponse() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Length", "100").withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
+    assertTruncatedResponseFailure(wireMock.url(REQUEST_PATH), exception);
   }
 
   @Test
@@ -390,6 +440,78 @@ class SimpleHttpGetDataLoaderTest {
   }
 
   @Test
+  void requestShouldReuseConnection_SubsequentRequestsOfDifferentDataLoaderInstances() throws Exception {
+    // The server accepts a single connection only, so the second request succeeds only if the connection is reused
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      String url = startServer(serverSocket, socket -> sendResponses(socket,
+              "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD"));
+      for (int i = 0; i < 2; ++i) {
+        byte[] response = createDataLoader(0).request(url, true);
+        assertArrayEquals("ABCD".getBytes(StandardCharsets.US_ASCII), response);
+      }
+    }
+  }
+
+  @Test
+  void requestShouldCloseIdleConnection_NoSubsequentRequests() throws Exception {
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      CountDownLatch connectionClosedByClient = new CountDownLatch(1);
+      String url = startServer(serverSocket, socket -> {
+        sendResponse(socket, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD");
+        connectionClosedByClient.countDown();
+      });
+      byte[] response = createDataLoader(0).request(url, true);
+      assertArrayEquals("ABCD".getBytes(StandardCharsets.US_ASCII), response);
+      assertTrue(connectionClosedByClient.await(15, TimeUnit.SECONDS), "Idle connection was not closed");
+    }
+  }
+
+  @Test
+  void requestShouldReturnResponseBytesOnHttp200_ChunkedResponseWithExtensionsAndTrailers() throws Exception {
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      String url = startServer(serverSocket, socket -> sendResponse(socket,
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=1\r\nAB\r\n2\r\nCD\r\n0\r\nX-Trailer: a\r\n\r\n"));
+      byte[] response = createDataLoader(0).request(url, true);
+      assertArrayEquals("ABCD".getBytes(StandardCharsets.US_ASCII), response);
+    }
+  }
+
+  @Test
+  void requestShouldReturnCompressedResponseBytesAsReceived() throws IOException {
+    ByteArrayOutputStream gzipped = new ByteArrayOutputStream();
+    try (GZIPOutputStream gzip = new GZIPOutputStream(gzipped)) {
+      gzip.write(MOCK_RESPONSE);
+    }
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Encoding", "gzip").withBody(gzipped.toByteArray())));
+    byte[] response = createDataLoader(0).request(wireMock.url(REQUEST_PATH), true);
+    assertArrayEquals(gzipped.toByteArray(), response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)).withoutHeader("Accept-Encoding"));
+  }
+
+  @Test
+  void requestShouldSendPercentEncodedPathAndQueryAsIs() {
+    String path = "/certs/My%20CA.crt?x=%41";
+    wireMock.stubFor(get(urlEqualTo(path)).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    byte[] response = createDataLoader(0).request(wireMock.url(path), true);
+    assertArrayEquals(MOCK_RESPONSE, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(path)));
+  }
+
+  @Test
+  void toRequestUriShouldQuoteOnlyIllegalCharacters() throws Exception {
+    URI uri = SimpleHttpGetDataLoader.toRequestUri(new URL("http://ca.example:8080/a b/%41%zz/\u00F5?q=[1]&r=%2F#frag"));
+    assertEquals("http://ca.example:8080/a%20b/%41%25zz/%C3%B5?q=%5B1%5D&r=%2F", uri.toString());
+  }
+
+  @Test
+  void toRequestUriShouldAcceptHostNameWithUnderscore() throws Exception {
+    HttpGet request = new HttpGet(SimpleHttpGetDataLoader.toRequestUri(new URL("http://my_host.example.com/ca.crt")));
+    assertEquals("my_host.example.com", request.getAuthority().getHostName());
+    assertEquals("/ca.crt", request.getRequestUri());
+  }
+
+  @Test
   void requestShouldIncludeSpecificUserAgentHeaderIfSpecified() {
     wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.ok()));
     SimpleHttpGetDataLoader dataLoader = new SimpleHttpGetDataLoader();
@@ -399,11 +521,82 @@ class SimpleHttpGetDataLoaderTest {
             .withHeader("User-Agent", equalTo("test-user-agent-string")));
   }
 
+  /**
+   * Serves a single connection in a background thread.
+   * @return the URL of the server
+   */
+  private static String startServer(ServerSocket serverSocket, Consumer<Socket> connectionHandler) {
+    Thread server = new Thread(() -> {
+      try (Socket socket = serverSocket.accept()) {
+        connectionHandler.accept(socket);
+      } catch (IOException e) {
+        // The client has aborted the request
+      }
+    });
+    server.setDaemon(true);
+    server.start();
+    return "http://127.0.0.1:" + serverSocket.getLocalPort() + REQUEST_PATH;
+  }
+
+  /**
+   * Sends the response after reading the request, and keeps the connection open until the client closes it, so that
+   * closing the connection never discards an unread request and resets the connection.
+   */
+  private static void sendResponse(Socket socket, String response) {
+    try {
+      readRequestHeaders(socket);
+      socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      while (socket.getInputStream().read() >= 0) {
+        // Wait for the client to close the connection
+      }
+    } catch (IOException e) {
+      // The client has aborted the request
+    }
+  }
+
+  /**
+   * Sends the same response to every request received over the connection, until the client closes it.
+   */
+  private static void sendResponses(Socket socket, String response) {
+    try {
+      while (readRequestHeaders(socket)) {
+        socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
+        socket.getOutputStream().flush();
+      }
+    } catch (IOException e) {
+      // The client has aborted the request
+    }
+  }
+
+  /**
+   * @return {@code true} if the request headers were read, {@code false} if the client closed the connection
+   */
+  private static boolean readRequestHeaders(Socket socket) throws IOException {
+    InputStream in = socket.getInputStream();
+    int matched = 0;
+    for (int b; matched < 4 && (b = in.read()) >= 0; ) {
+      matched = (b == "\r\n\r\n".charAt(matched)) ? matched + 1 : (b == '\r' ? 1 : 0);
+    }
+    return matched == 4;
+  }
+
   private void assertLogInOrder(Matcher... matchers) {
     ArgumentCaptor<ILoggingEvent> argumentCaptor = ArgumentCaptor.forClass(ILoggingEvent.class);
     Mockito.verify(mockedAppender, Mockito.times(matchers.length)).doAppend(argumentCaptor.capture());
     List listOfMessages = argumentCaptor.getAllValues().stream().map(ILoggingEvent::getFormattedMessage).collect(Collectors.toList());
     MatcherAssert.assertThat(listOfMessages, IsIterableContainingInOrder.contains(matchers));
+  }
+
+  /**
+   * A response shorter than its Content-Length must fail promptly with an I/O error rather than wait for the read
+   * timeout.
+   */
+  private static void assertTruncatedResponseFailure(String url, IllegalStateException exception) {
+    MatcherAssert.assertThat(exception.getMessage(), Matchers.startsWith("Failed to read from '" + url + "': "));
+    assertInstanceOf(IOException.class, exception.getCause());
+    MatcherAssert.assertThat("Request should not wait for the read timeout", exception.getCause(),
+            Matchers.not(Matchers.instanceOf(java.net.SocketTimeoutException.class)));
   }
 
   private static SimpleHttpGetDataLoader createDataLoader(int followRedirects) {
