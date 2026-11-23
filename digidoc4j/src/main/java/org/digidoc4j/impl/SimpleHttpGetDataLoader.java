@@ -14,10 +14,12 @@ import eu.europa.esig.dss.spi.client.http.DataLoader;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.ManagedHttpClientConnectionFactory;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.impl.routing.SystemDefaultRoutePlanner;
@@ -25,6 +27,7 @@ import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.config.Http1Config;
 import org.apache.hc.core5.io.Closer;
 import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
@@ -38,6 +41,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -46,6 +50,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,6 +75,13 @@ class SimpleHttpGetDataLoader implements DataLoader {
   private static final String USER_AGENT_HEADER = "User-Agent";
   private static final String LEGAL_URI_PATH_AND_QUERY_SYMBOLS = "-._~!$&'()*+,;=:@/?";
   private static final int BUFFER_SIZE = 8192;
+  /**
+   * The largest response that can be accumulated into a byte array. Exceeding it would fail with an
+   * {@link OutOfMemoryError} instead of a regular I/O error, so it is enforced even when no maximum input size is set.
+   */
+  private static final int MAX_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
+  private static final int MAX_HEADER_LINE_LENGTH = 8192;
+  private static final int MAX_HEADER_COUNT = 100;
   private static final TimeValue MAX_IDLE_CONNECTION_TIME = TimeValue.ofSeconds(5);
   private static final TimeValue VALIDATE_CONNECTION_AFTER_INACTIVITY = TimeValue.ofSeconds(1);
 
@@ -80,8 +92,8 @@ class SimpleHttpGetDataLoader implements DataLoader {
   private static final ConcurrentMap<Integer, SharedHttpClient> SHARED_HTTP_CLIENTS = new ConcurrentHashMap<>();
 
   /**
-   * Closes idle pooled connections. A single daemon thread is started on demand and stops after being idle for a
-   * while, so no thread is left running when there is nothing to do.
+   * Aborts requests that exceed the total timeout and closes idle pooled connections. A single daemon thread is started
+   * on demand and stops after being idle for a while, so no thread is left running when there is nothing to do.
    */
   private static final ScheduledThreadPoolExecutor SCHEDULER = createScheduler();
 
@@ -89,6 +101,8 @@ class SimpleHttpGetDataLoader implements DataLoader {
   private int followRedirects = 0;
   private int connectTimeout = 2000;
   private int readTimeout = 2000;
+  private int maxInputSize = 0;
+  private int totalTimeout = 0;
 
   /**
    * Execute a HTTP GET operation.
@@ -207,21 +221,93 @@ class SimpleHttpGetDataLoader implements DataLoader {
     return readTimeout;
   }
 
+  /**
+   * Sets the maximum allowed size of a response body, in bytes.
+   * A value of zero is interpreted as unlimited, in which case the response body is still limited to what fits into
+   * a byte array.
+   * The response headers and trailers are not covered by this limit; instead, each header line is limited to
+   * {@value #MAX_HEADER_LINE_LENGTH} characters and the number of headers to {@value #MAX_HEADER_COUNT}.
+   * @param maxInputSize maximum response size in bytes
+   * @throws IllegalArgumentException if the specified size is negative
+   */
+  public void setMaxInputSize(int maxInputSize) {
+    if (maxInputSize < 0) {
+      throw new IllegalArgumentException("Max input size must not be negative: " + maxInputSize);
+    }
+    this.maxInputSize = maxInputSize;
+  }
+
+  /**
+   * Gets the currently set maximum allowed size of a response body, in bytes.
+   * @return maximum response size in bytes, zero if unlimited
+   */
+  public int getMaxInputSize() {
+    return maxInputSize;
+  }
+
+  /**
+   * Sets the maximum total time, in milliseconds, that a single request is allowed to take, counted from the start of
+   * the request. This covers connecting, the TLS handshake, following redirects, receiving the response headers and
+   * reading the response body, including the chunked transfer coding metadata and trailers. When the total timeout is
+   * exceeded, the request is aborted by closing its connection. This prevents a server from keeping a request alive
+   * indefinitely by sending the response slowly enough to never trigger the read timeout.
+   * Resolving the host name cannot be aborted and is bounded only by the system resolver.
+   * A value of zero is interpreted as unlimited.
+   * @param totalTimeout total timeout value in milliseconds
+   * @throws IllegalArgumentException if the specified timeout is negative
+   */
+  public void setTotalTimeout(int totalTimeout) {
+    if (totalTimeout < 0) {
+      throw new IllegalArgumentException("Total timeout must not be negative: " + totalTimeout);
+    }
+    this.totalTimeout = totalTimeout;
+  }
+
+  /**
+   * Gets the currently set total timeout value, in milliseconds.
+   * @return currently set total timeout value in milliseconds, zero if unlimited
+   */
+  public int getTotalTimeout() {
+    return totalTimeout;
+  }
+
   protected byte[] request(String url, boolean refresh) {
     SharedHttpClient sharedHttpClient = SHARED_HTTP_CLIENTS.computeIfAbsent(connectTimeout, SharedHttpClient::new);
+    TotalTimeoutCanceller canceller = new TotalTimeoutCanceller();
+    ScheduledFuture<?> totalTimeoutTask = totalTimeout > 0
+            ? SCHEDULER.schedule(canceller, totalTimeout, TimeUnit.MILLISECONDS)
+            : null;
     try {
-      return request(sharedHttpClient.httpClient, getHttpUrl(url, Optional.empty()));
-    } catch (IOException e) {
-      throw new IllegalStateException("Failed to read from '" + url + "': " + e.getMessage(), e);
+      byte[] response = request(sharedHttpClient.httpClient, getHttpUrl(url, Optional.empty()), canceller);
+      // A response of unspecified size, whose connection was closed by the canceller, may appear to be complete
+      if (canceller.isTimedOut()) {
+        throw new SocketTimeoutException(createTotalTimeoutExceededMessage());
+      }
+      return response;
+    } catch (IOException | RuntimeException e) {
+      Exception failure = e;
+      if (canceller.isTimedOut()) {
+        // Aborting a request from another thread may surface as any kind of exception
+        failure = new SocketTimeoutException(createTotalTimeoutExceededMessage());
+        failure.initCause(e);
+      } else if (e instanceof RuntimeException) {
+        throw (RuntimeException) e;
+      }
+      throw new IllegalStateException("Failed to read from '" + url + "': " + failure.getMessage(), failure);
     } finally {
+      if (totalTimeoutTask != null) totalTimeoutTask.cancel(false);
       // The connection may have been returned to the pool, so make sure it is closed if it is not reused
       sharedHttpClient.scheduleIdleConnectionCleanup();
     }
   }
 
-  private byte[] request(CloseableHttpClient httpClient, URL url) throws IOException {
+  private byte[] request(CloseableHttpClient httpClient, URL url, TotalTimeoutCanceller canceller) throws IOException {
     for (int redirects = 0; ; ++redirects) {
       HttpGet request = createRequest(url);
+      if (!canceller.setCurrentRequest(request)) {
+        // The total timeout was exceeded before this request (e.g. a redirect) could be started
+        throw new SocketTimeoutException(createTotalTimeoutExceededMessage());
+      }
       ClassicHttpResponse response = httpClient.executeOpen(null, request, null);
       // Closing a response that has not been read completely would read the rest of it in order to reuse the
       // connection, so the connection is discarded instead, unless there is nothing left to read
@@ -337,6 +423,9 @@ class SimpleHttpGetDataLoader implements DataLoader {
     long contentLength = entity.getContentLength();
     if (contentLength >= 0L) {
       LOGGER.debug("Reading response of specific size: {}", contentLength);
+      if (isMaxInputSizeExceeded(contentLength)) {
+        throw createMaxInputSizeExceededException();
+      }
       if (contentLength > Integer.MAX_VALUE) {
         throw new IOException("Unsupported Content-Length: " + contentLength);
       }
@@ -366,10 +455,29 @@ class SimpleHttpGetDataLoader implements DataLoader {
         }
         break;
       }
+      long size = (long) out.size() + read;
+      if (isMaxInputSizeExceeded(size)) {
+        throw createMaxInputSizeExceededException();
+      }
+      if (size > MAX_ARRAY_LENGTH) {
+        throw new IOException("Response size exceeds the maximum supported size of " + MAX_ARRAY_LENGTH + " bytes");
+      }
       out.write(buffer, 0, read);
       remaining -= read;
     }
     return out.toByteArray();
+  }
+
+  private boolean isMaxInputSizeExceeded(long size) {
+    return maxInputSize > 0 && size > maxInputSize;
+  }
+
+  private IOException createMaxInputSizeExceededException() {
+    return new IOException("Response size exceeds the maximum allowed input size of " + maxInputSize + " bytes");
+  }
+
+  private String createTotalTimeoutExceededMessage() {
+    return "Total timeout of " + totalTimeout + " ms exceeded";
   }
 
   private static boolean shouldRedirect(int httpStatus) {
@@ -413,6 +521,12 @@ class SimpleHttpGetDataLoader implements DataLoader {
                       // Requests are not retried, so check that a reused connection has not been closed by the server
                       .setValidateAfterInactivity(VALIDATE_CONNECTION_AFTER_INACTIVITY)
                       .build())
+              .setConnectionFactory(ManagedHttpClientConnectionFactory.builder()
+                      .http1Config(Http1Config.custom()
+                              .setMaxLineLength(MAX_HEADER_LINE_LENGTH)
+                              .setMaxHeaderCount(MAX_HEADER_COUNT)
+                              .build())
+                      .build())
               .setMaxConnTotal(Integer.MAX_VALUE)
               .setMaxConnPerRoute(Integer.MAX_VALUE)
               .build();
@@ -443,6 +557,42 @@ class SimpleHttpGetDataLoader implements DataLoader {
       connectionManager.closeIdle(MAX_IDLE_CONNECTION_TIME);
       if (connectionManager.getTotalStats().getAvailable() > 0) {
         scheduleIdleConnectionCleanup();
+      }
+    }
+  }
+
+  /**
+   * Aborts the request in progress when the total timeout is exceeded. Cancelling a request closes its connection
+   * immediately, which makes any blocked connect, TLS handshake or read fail, whichever phase the request is in.
+   */
+  static final class TotalTimeoutCanceller implements Runnable {
+
+    private HttpUriRequestBase currentRequest;
+    private boolean timedOut;
+
+    /**
+     * Registers the request that is about to be executed, unless the total timeout has already been exceeded.
+     * Checking and registering under the same lock ensures that a timeout is never missed between two requests.
+     *
+     * @return {@code true} if the request was registered, {@code false} if the total timeout has been exceeded
+     */
+    synchronized boolean setCurrentRequest(HttpUriRequestBase request) {
+      if (timedOut) {
+        return false;
+      }
+      currentRequest = request;
+      return true;
+    }
+
+    synchronized boolean isTimedOut() {
+      return timedOut;
+    }
+
+    @Override
+    public synchronized void run() {
+      timedOut = true;
+      if (currentRequest != null) {
+        currentRequest.cancel();
       }
     }
   }

@@ -19,6 +19,7 @@ import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import eu.europa.esig.dss.model.x509.CertificateToken;
 import eu.europa.esig.dss.spi.DSSUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
 import org.hamcrest.Matcher;
 import org.hamcrest.MatcherAssert;
@@ -32,10 +33,14 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -43,6 +48,7 @@ import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -57,6 +63,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -138,6 +145,19 @@ class SimpleHttpGetDataLoaderTest {
   }
 
   @Test
+  void requestShouldReportMaxInputSizeExceededOnHttp200_ContentLengthHeaderTooLargeAndMaxInputSizeSet() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Length", Long.toString(Integer.MAX_VALUE + 1L)).withBody(new byte[1])));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(1024);
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
+    assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH)
+            + "': Response size exceeds the maximum allowed input size of 1024 bytes", exception.getMessage());
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
   void requestShouldReturnResponseBytesOnHttp200_ContentLengthHeaderAndResponseDeliveredInChunks() {
     byte[] mockResponse = new byte[64 * 1024];
     Arrays.fill(mockResponse, (byte) 7);
@@ -153,10 +173,47 @@ class SimpleHttpGetDataLoaderTest {
   }
 
   @Test
-  void requestShouldFailWithoutPreallocatingOnHttp200_HugeContentLengthHeader() {
+  void requestShouldReturnResponseBytesOnHttp200_NoContentLengthHeaderAndResponseSizeEqualToMaxInputSize() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(MOCK_RESPONSE.length);
+    byte[] response = dataLoader.request(wireMock.url(REQUEST_PATH), true);
+    assertArrayEquals(MOCK_RESPONSE, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldReturnResponseBytesOnHttp200_ContentLengthHeaderEqualToMaxInputSize() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Length", Integer.toString(MOCK_RESPONSE.length)).withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(MOCK_RESPONSE.length);
+    byte[] response = dataLoader.request(wireMock.url(REQUEST_PATH), true);
+    assertArrayEquals(MOCK_RESPONSE, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldFailToReturnResponseOnHttp200_NoContentLengthHeaderAndResponseLargerThanMaxInputSize() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(MOCK_RESPONSE.length - 1);
+    try {
+      dataLoader.request(wireMock.url(REQUEST_PATH), true);
+      fail("Should have thrown an exception");
+    } catch (Exception ex) {
+      assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH) + "': Response size exceeds the maximum allowed input size of "
+              + (MOCK_RESPONSE.length - 1) + " bytes", ex.getMessage());
+    }
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldFailWithoutPreallocatingOnHttp200_HugeContentLengthHeaderAndMaxInputSizeUnlimited() {
     wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
             .withHeader("Content-Length", Integer.toString(Integer.MAX_VALUE)).withBody(new byte[1])));
     SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(0);
     IllegalStateException exception = assertThrows(IllegalStateException.class,
             () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
     assertTruncatedResponseFailure(wireMock.url(REQUEST_PATH), exception);
@@ -168,9 +225,49 @@ class SimpleHttpGetDataLoaderTest {
     wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
             .withHeader("Content-Length", "100").withBody(MOCK_RESPONSE)));
     SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(1024);
     IllegalStateException exception = assertThrows(IllegalStateException.class,
             () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
     assertTruncatedResponseFailure(wireMock.url(REQUEST_PATH), exception);
+  }
+
+  @Test
+  void requestShouldFailToReturnResponseOnRedirectedHttp200_ResponseLargerThanMaxInputSize() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(302)
+            .withHeader(LOCATION_HEADER, REDIRECT_PATH)));
+    wireMock.stubFor(get(REDIRECT_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(1);
+    dataLoader.setMaxInputSize(MOCK_RESPONSE.length - 1);
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
+    assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH) + "': Response size exceeds the maximum allowed input size of "
+            + (MOCK_RESPONSE.length - 1) + " bytes", exception.getMessage());
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REDIRECT_PATH)));
+  }
+
+  @Test
+  void requestShouldFailToReturnResponseOnHttp200_ContentLengthHeaderLargerThanMaxInputSize() {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200)
+            .withHeader("Content-Length", Integer.toString(MOCK_RESPONSE.length)).withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(MOCK_RESPONSE.length - 1);
+    try {
+      dataLoader.request(wireMock.url(REQUEST_PATH), true);
+      fail("Should have thrown an exception");
+    } catch (Exception ex) {
+      assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH) + "': Response size exceeds the maximum allowed input size of "
+              + (MOCK_RESPONSE.length - 1) + " bytes", ex.getMessage());
+    }
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void setMaxInputSizeShouldFailOnNegativeValue() {
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+            () -> dataLoader.setMaxInputSize(-1));
+    assertEquals("Max input size must not be negative: -1", exception.getMessage());
+    assertEquals(0, dataLoader.getMaxInputSize());
   }
 
   @Test
@@ -440,6 +537,210 @@ class SimpleHttpGetDataLoaderTest {
   }
 
   @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_ResponseBodyDeliveredSlowly() {
+    // Each chunk arrives well within the read timeout, so only the total timeout can abort the request
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(new byte[100])
+            .withChunkedDribbleDelay(10, 3000)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setReadTimeout(1000);
+    dataLoader.setTotalTimeout(1000);
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
+    assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH) + "': Total timeout of 1000 ms exceeded",
+            exception.getMessage());
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_TimeSpentOnRedirectsCounts() {
+    for (int i = 0; i < 3; ++i) {
+      wireMock.stubFor(get(REQUEST_PATH + i).willReturn(WireMock.aResponse().withStatus(302)
+              .withHeader(LOCATION_HEADER, REQUEST_PATH + (i + 1)).withFixedDelay(400)));
+    }
+    wireMock.stubFor(get(REQUEST_PATH + 3).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(3);
+    dataLoader.setReadTimeout(1000);
+    dataLoader.setTotalTimeout(1000);
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH + 0), true));
+    assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH + 0) + "': Total timeout of 1000 ms exceeded",
+            exception.getMessage());
+  }
+
+  @Test
+  void totalTimeoutCancellerShouldRefuseNewRequestAfterTimeout_TimeoutBetweenRedirects() {
+    // The timeout cancels the request in progress; the next request (e.g. a redirect) must then not be started at all
+    SimpleHttpGetDataLoader.TotalTimeoutCanceller canceller = new SimpleHttpGetDataLoader.TotalTimeoutCanceller();
+    HttpGet previousRequest = new HttpGet(wireMock.url(REQUEST_PATH));
+    HttpGet nextRequest = new HttpGet(wireMock.url(REDIRECT_PATH));
+    assertTrue(canceller.setCurrentRequest(previousRequest));
+
+    canceller.run();
+
+    assertTrue(canceller.isTimedOut());
+    assertTrue(previousRequest.isCancelled());
+    assertFalse(canceller.setCurrentRequest(nextRequest));
+    assertFalse(nextRequest.isCancelled());
+  }
+
+  @Test
+  void requestShouldReturnResponseBytesWhenTotalTimeoutIsNotReached() {
+    byte[] mockResponse = new byte[100];
+    Arrays.fill(mockResponse, (byte) 3);
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(mockResponse)
+            .withChunkedDribbleDelay(3, 600)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setReadTimeout(1000);
+    dataLoader.setTotalTimeout(3000);
+    byte[] response = dataLoader.request(wireMock.url(REQUEST_PATH), true);
+    assertArrayEquals(mockResponse, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void setTotalTimeoutShouldFailOnNegativeValue() {
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+            () -> dataLoader.setTotalTimeout(-1));
+    assertEquals("Total timeout must not be negative: -1", exception.getMessage());
+    assertEquals(0, dataLoader.getTotalTimeout());
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_ResponseHeadersDeliveredSlowly() throws Exception {
+    // Each header byte arrives well within the read timeout, so only the total timeout can abort the request
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      Thread server = new Thread(() -> dripResponseHeaders(serverSocket));
+      server.setDaemon(true);
+      server.start();
+      String url = "http://127.0.0.1:" + serverSocket.getLocalPort() + REQUEST_PATH;
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setReadTimeout(1000);
+      dataLoader.setTotalTimeout(1500);
+      long start = System.nanoTime();
+      IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertEquals("Failed to read from '" + url + "': Total timeout of 1500 ms exceeded", exception.getMessage());
+      assertTrue(elapsedMillis < 5000, "Request should be aborted soon after the total timeout, took " + elapsedMillis + " ms");
+    }
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_TlsHandshakeStalls() throws Exception {
+    // The server accepts the connection but never answers the TLS handshake; the read timeout is longer than the test
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      Thread server = new Thread(() -> acceptAndStaySilent(serverSocket));
+      server.setDaemon(true);
+      server.start();
+      String url = "https://127.0.0.1:" + serverSocket.getLocalPort() + REQUEST_PATH;
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setConnectTimeout(10000);
+      dataLoader.setReadTimeout(10000);
+      dataLoader.setTotalTimeout(1500);
+      long start = System.nanoTime();
+      IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertEquals("Failed to read from '" + url + "': Total timeout of 1500 ms exceeded", exception.getMessage());
+      assertTrue(elapsedMillis < 5000, "Request should be aborted soon after the total timeout, took " + elapsedMillis + " ms");
+    }
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_HttpsResponseHeadersDelayed() throws Exception {
+    // The read timeout is longer than the response delay, so only the total timeout can abort the request
+    wireMockHttps.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)
+            .withFixedDelay(8000)));
+    SSLContext defaultSslContext = SSLContext.getDefault();
+    SSLContext.setDefault(createTrustAllSslContext());
+    try {
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setReadTimeout(10000);
+      dataLoader.setTotalTimeout(1500);
+      long start = System.nanoTime();
+      IllegalStateException exception = assertThrows(IllegalStateException.class,
+              () -> dataLoader.request(wireMockHttps.url(REQUEST_PATH), true));
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertEquals("Failed to read from '" + wireMockHttps.url(REQUEST_PATH) + "': Total timeout of 1500 ms exceeded",
+              exception.getMessage());
+      assertTrue(elapsedMillis < 5000, "Request should be aborted soon after the total timeout, took " + elapsedMillis + " ms");
+      wireMockHttps.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+    } finally {
+      SSLContext.setDefault(defaultSslContext);
+    }
+  }
+
+  @Test
+  void requestShouldFailWithoutReadingRestOfResponse_MaxInputSizeExceeded() {
+    // The rest of the body would take 5 s to arrive; it must not be read to the end when the response is discarded
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(new byte[100 * 1024])
+            .withChunkedDribbleDelay(10, 5000)));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setMaxInputSize(1024);
+    long start = System.nanoTime();
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> dataLoader.request(wireMock.url(REQUEST_PATH), true));
+    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    assertEquals("Failed to read from '" + wireMock.url(REQUEST_PATH)
+            + "': Response size exceeds the maximum allowed input size of 1024 bytes", exception.getMessage());
+    assertTrue(elapsedMillis < 2500, "Response should be discarded without reading it to the end, took " + elapsedMillis + " ms");
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_WaitingForResponseBodyOfUnspecifiedSize() throws Exception {
+    // The read timeout is longer than the body delay; the request must not be reported as complete when aborted
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      Thread server = new Thread(() -> sendDelayedBodyOfUnknownSize(serverSocket, 3000, new byte[2048]));
+      server.setDaemon(true);
+      server.start();
+      String url = "http://127.0.0.1:" + serverSocket.getLocalPort() + REQUEST_PATH;
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setReadTimeout(5000);
+      dataLoader.setTotalTimeout(500);
+      long start = System.nanoTime();
+      IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertEquals("Failed to read from '" + url + "': Total timeout of 500 ms exceeded", exception.getMessage());
+      assertTrue(elapsedMillis < 2500, "Request should be aborted soon after the total timeout, took " + elapsedMillis + " ms");
+    }
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_ChunkExtensionDeliveredSlowly() throws Exception {
+    // A chunk header that never ends, sent slowly enough to never trigger the read timeout
+    assertTotalTimeoutReachedForSlowChunkedResponse("4\r\nABCD\r\n1;ext=");
+  }
+
+  @Test
+  void requestShouldFailWhenTotalTimeoutIsReached_TrailerDeliveredSlowly() throws Exception {
+    // A trailer header that never ends, sent slowly enough to never trigger the read timeout
+    assertTotalTimeoutReachedForSlowChunkedResponse("4\r\nABCD\r\n0\r\nX-Slow-Trailer: ");
+  }
+
+  @Test
+  void requestShouldFailOnTooLongTrailerLine() throws Exception {
+    String trailer = "X-Long-Trailer: " + StringUtils.repeat('a', 10000) + "\r\n";
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      String url = startServer(serverSocket, socket -> sendResponse(socket,
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nABCD\r\n0\r\n" + trailer + "\r\n"));
+      IllegalStateException exception = assertThrows(IllegalStateException.class,
+              () -> createDataLoader(0).request(url, true));
+      assertEquals("Failed to read from '" + url + "': Maximum line length limit exceeded", exception.getMessage());
+    }
+  }
+
+  @Test
+  void requestShouldFailOnTooLongResponseHeaderLine() throws Exception {
+    String header = "X-Long-Header: " + StringUtils.repeat('a', 10000) + "\r\n";
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      String url = startServer(serverSocket, socket -> sendResponse(socket,
+              "HTTP/1.1 200 OK\r\n" + header + "Content-Length: 4\r\n\r\nABCD"));
+      IllegalStateException exception = assertThrows(IllegalStateException.class,
+              () -> createDataLoader(0).request(url, true));
+      assertEquals("Failed to read from '" + url + "': Maximum line length limit exceeded", exception.getMessage());
+    }
+  }
+
+  @Test
   void requestShouldReuseConnection_SubsequentRequestsOfDifferentDataLoaderInstances() throws Exception {
     // The server accepts a single connection only, so the second request succeeds only if the connection is reused
     try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
@@ -521,6 +822,30 @@ class SimpleHttpGetDataLoaderTest {
             .withHeader("User-Agent", equalTo("test-user-agent-string")));
   }
 
+  private static void acceptAndStaySilent(ServerSocket serverSocket) {
+    try (Socket socket = serverSocket.accept()) {
+      while (socket.getInputStream().read() >= 0) {
+        // Discard whatever the client sends until it closes the connection
+      }
+    } catch (IOException e) {
+      // The client has aborted the request
+    }
+  }
+
+  private static void assertTotalTimeoutReachedForSlowChunkedResponse(String bodyPrefix) throws Exception {
+    try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      String url = startServer(serverSocket, socket -> dripChunkedResponse(socket, bodyPrefix));
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setReadTimeout(1000);
+      dataLoader.setTotalTimeout(1500);
+      long start = System.nanoTime();
+      IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertEquals("Failed to read from '" + url + "': Total timeout of 1500 ms exceeded", exception.getMessage());
+      assertTrue(elapsedMillis < 5000, "Request should be aborted soon after the total timeout, took " + elapsedMillis + " ms");
+    }
+  }
+
   /**
    * Serves a single connection in a background thread.
    * @return the URL of the server
@@ -556,6 +881,26 @@ class SimpleHttpGetDataLoaderTest {
   }
 
   /**
+   * Sends the response headers and the beginning of a chunked response body, and then keeps sending one more byte
+   * every 200 ms for at most 10 seconds.
+   */
+  private static void dripChunkedResponse(Socket socket, String bodyPrefix) {
+    try {
+      readRequestHeaders(socket);
+      OutputStream out = socket.getOutputStream();
+      out.write(("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + bodyPrefix).getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      for (int i = 0; i < 50; ++i) {
+        Thread.sleep(200);
+        out.write('a');
+        out.flush();
+      }
+    } catch (IOException | InterruptedException e) {
+      // The client has aborted the request
+    }
+  }
+
+  /**
    * Sends the same response to every request received over the connection, until the client closes it.
    */
   private static void sendResponses(Socket socket, String response) {
@@ -579,6 +924,59 @@ class SimpleHttpGetDataLoaderTest {
       matched = (b == "\r\n\r\n".charAt(matched)) ? matched + 1 : (b == '\r' ? 1 : 0);
     }
     return matched == 4;
+  }
+
+  /**
+   * The server certificate of {@link #wireMockHttps} is not trusted by default, and the SSL truststore system
+   * properties cannot be changed during a JVM run (see the disabled HTTPS redirect tests), so certificate validation
+   * is disabled for the duration of a test instead.
+   */
+  private static SSLContext createTrustAllSslContext() throws Exception {
+    X509TrustManager trustAllManager = new X509TrustManager() {
+      @Override
+      public void checkClientTrusted(X509Certificate[] chain, String authType) {
+      }
+
+      @Override
+      public void checkServerTrusted(X509Certificate[] chain, String authType) {
+      }
+
+      @Override
+      public X509Certificate[] getAcceptedIssuers() {
+        return new X509Certificate[0];
+      }
+    };
+    SSLContext sslContext = SSLContext.getInstance("TLS");
+    sslContext.init(null, new TrustManager[] {trustAllManager}, null);
+    return sslContext;
+  }
+
+  private static void dripResponseHeaders(ServerSocket serverSocket) {
+    try (Socket socket = serverSocket.accept()) {
+      OutputStream out = socket.getOutputStream();
+      out.write("HTTP/1.1 200 OK\r\nX-Slow-Header: ".getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      while (true) {
+        Thread.sleep(200);
+        out.write('a');
+        out.flush();
+      }
+    } catch (IOException | InterruptedException e) {
+      // The client has aborted the request
+    }
+  }
+
+  private static void sendDelayedBodyOfUnknownSize(ServerSocket serverSocket, long delayMillis, byte[] body) {
+    try (Socket socket = serverSocket.accept()) {
+      OutputStream out = socket.getOutputStream();
+      out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      Thread.sleep(delayMillis);
+      out.write(body);
+      out.flush();
+    } catch (IOException | InterruptedException e) {
+      // The client has aborted the request
+    }
   }
 
   private void assertLogInOrder(Matcher... matchers) {
