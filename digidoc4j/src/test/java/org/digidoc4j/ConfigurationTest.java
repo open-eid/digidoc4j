@@ -1411,6 +1411,10 @@ class ConfigurationTest extends AbstractTest {
     assertEquals("true", configuration.getRegistry().get(ConfigurationParameter.preferAiaOcsp).get(0));
     assertEquals("73", configuration.getRegistry().get(ConfigurationParameter.ZipCompressionRatioCheckThreshold).get(0));
     assertEquals("37", configuration.getRegistry().get(ConfigurationParameter.MaxAllowedZipCompressionRatio).get(0));
+    assertEquals("1357", configuration.getRegistry().get(ConfigurationParameter.AiaConnectionTimeoutInMillis).get(0));
+    assertEquals("2468", configuration.getRegistry().get(ConfigurationParameter.AiaSocketTimeoutInMillis).get(0));
+    assertEquals("4321", configuration.getRegistry().get(ConfigurationParameter.AiaMaxInputSizeInBytes).get(0));
+    assertEquals("8765", configuration.getRegistry().get(ConfigurationParameter.AiaTotalTimeoutInMillis).get(0));
     assertEquals("SHA384", configuration.getRegistry().get(ConfigurationParameter.ArchiveTimestampDigestAlgorithm).get(0));
     assertEquals("SHA512", configuration.getRegistry().get(ConfigurationParameter.ArchiveTimestampReferenceDigestAlgorithm).get(0));
 
@@ -1467,6 +1471,182 @@ class ConfigurationTest extends AbstractTest {
     configuration.setSocketTimeout(5000);
     assertEquals(2000, configuration.getConnectionTimeout());
     assertEquals(5000, configuration.getSocketTimeout());
+  }
+
+  @Test
+  void getDefaultAiaSettings() {
+    assertEquals(5000, configuration.getAiaConnectionTimeout());
+    assertEquals(5000, configuration.getAiaSocketTimeout());
+    assertEquals(1024 * 1024, configuration.getAiaMaxInputSizeInBytes());
+    assertEquals(10000, configuration.getAiaTotalTimeout());
+  }
+
+  @Test
+  void defaultAiaSettings_areNotStoredInRegistry() {
+    // The constructor loads the default configuration file before initializing default values, so a default value
+    // stored in the registry would silently override the value from that file
+    Configuration configuration = new Configuration(Configuration.Mode.TEST);
+    assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaConnectionTimeoutInMillis));
+    assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaSocketTimeoutInMillis));
+    assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaMaxInputSizeInBytes));
+    assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaTotalTimeoutInMillis));
+  }
+
+  @Test
+  void getAiaTimeouts_whenNotSet_doNotFallBackToGenericTimeouts() {
+    configuration.setConnectionTimeout(2345);
+    configuration.setSocketTimeout(1234);
+    assertEquals(5000, configuration.getAiaConnectionTimeout());
+    assertEquals(5000, configuration.getAiaSocketTimeout());
+  }
+
+  @Test
+  void setAiaSettingsFromCode() {
+    configuration.setConnectionTimeout(2345);
+    configuration.setSocketTimeout(1234);
+    configuration.setAiaConnectionTimeout(3456);
+    configuration.setAiaSocketTimeout(4567);
+    configuration.setAiaMaxInputSizeInBytes(5678);
+    configuration.setAiaTotalTimeout(6789);
+    assertEquals(3456, configuration.getAiaConnectionTimeout());
+    assertEquals(4567, configuration.getAiaSocketTimeout());
+    assertEquals(5678, configuration.getAiaMaxInputSizeInBytes());
+    assertEquals(6789, configuration.getAiaTotalTimeout());
+    assertEquals(2345, configuration.getConnectionTimeout());
+    assertEquals(1234, configuration.getSocketTimeout());
+  }
+
+  @Test
+  void loadAiaSettingsFromFile() {
+    configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_aia_settings.yaml");
+    assertEquals(3000, configuration.getAiaConnectionTimeout());
+    assertEquals(1000, configuration.getAiaSocketTimeout());
+    assertEquals(2048, configuration.getAiaMaxInputSizeInBytes());
+    assertEquals(5000, configuration.getAiaTotalTimeout());
+    assertEquals(4000, configuration.getConnectionTimeout());
+    assertEquals(2000, configuration.getSocketTimeout());
+  }
+
+  @Test
+  void loadGenericTimeoutsFromFile_aiaSettingsKeepDefaults() {
+    configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_connection_timeout.yaml");
+    assertEquals(5000, configuration.getAiaConnectionTimeout());
+    assertEquals(5000, configuration.getAiaSocketTimeout());
+    assertEquals(1024 * 1024, configuration.getAiaMaxInputSizeInBytes());
+    assertEquals(10000, configuration.getAiaTotalTimeout());
+  }
+
+  @Test
+  void setNegativeAiaConnectionTimeoutFromCode_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.setAiaConnectionTimeout(-1)
+    );
+
+    assertEquals("Configuration parameter AIA_CONNECTION_TIMEOUT should be greater or equal 0 " +
+            "but the actual value is: -1.", exception.getMessage());
+  }
+
+  @Test
+  void setNegativeAiaSocketTimeoutFromCode_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.setAiaSocketTimeout(-1)
+    );
+
+    assertEquals("Configuration parameter AIA_SOCKET_TIMEOUT should be greater or equal 0 " +
+            "but the actual value is: -1.", exception.getMessage());
+  }
+
+  @Test
+  void loadNegativeAiaTimeoutsFromFile_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_negative_aia_timeouts.yaml")
+    );
+
+    assertThat(exception.getMessage(), containsString(
+            "Configuration parameter AIA_CONNECTION_TIMEOUT should be greater or equal 0 but the actual value is: -1."));
+    assertThat(exception.getMessage(), containsString(
+            "Configuration parameter AIA_SOCKET_TIMEOUT should be greater or equal 0 but the actual value is: -2."));
+  }
+
+  @Test
+  void loadInvalidAiaTotalTimeoutFromFile() {
+    String expectedErrorMessage = "Configuration parameter AIA_TOTAL_TIMEOUT " +
+            "should have an integer value but the actual value is: invalidValue.";
+
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_invalid_aia_total_timeout.yaml")
+    );
+
+    assertThat(exception.getMessage(), containsString(expectedErrorMessage));
+  }
+
+  @Test
+  void setNegativeAiaTotalTimeoutFromCode_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.setAiaTotalTimeout(-1)
+    );
+
+    assertEquals("Configuration parameter AIA_TOTAL_TIMEOUT should be greater or equal 0 " +
+            "but the actual value is: -1.", exception.getMessage());
+    assertEquals(10000, configuration.getAiaTotalTimeout());
+  }
+
+  @Test
+  void loadInvalidAiaMaxInputSizeFromFile() {
+    String expectedErrorMessage = "Configuration parameter AIA_MAX_INPUT_SIZE_IN_BYTES " +
+            "should have an integer value but the actual value is: invalidValue.";
+
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_invalid_aia_max_input_size.yaml")
+    );
+
+    assertThat(exception.getMessage(), containsString(expectedErrorMessage));
+  }
+
+  @Test
+  void setNegativeAiaMaxInputSizeFromCode_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.setAiaMaxInputSizeInBytes(-1)
+    );
+
+    assertEquals("Configuration parameter AIA_MAX_INPUT_SIZE_IN_BYTES should be greater or equal 0 " +
+            "but the actual value is: -1.", exception.getMessage());
+    assertEquals(1024 * 1024, configuration.getAiaMaxInputSizeInBytes());
+  }
+
+  @Test
+  void loadNegativeAiaLimitsFromFile_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_negative_aia_limits.yaml")
+    );
+
+    assertThat(exception.getMessage(), containsString(
+            "Configuration parameter AIA_MAX_INPUT_SIZE_IN_BYTES should be greater or equal 0 but the actual value is: -1."));
+    assertThat(exception.getMessage(), containsString(
+            "Configuration parameter AIA_TOTAL_TIMEOUT should be greater or equal 0 but the actual value is: -2."));
+  }
+
+  @Test
+  void setZeroAiaLimitsFromCode_meansUnlimited() {
+    configuration.setAiaMaxInputSizeInBytes(0);
+    configuration.setAiaTotalTimeout(0);
+    assertEquals(0, configuration.getAiaMaxInputSizeInBytes());
+    assertEquals(0, configuration.getAiaTotalTimeout());
+  }
+
+  @Test
+  void loadZeroAiaLimitsFromFile_meansUnlimited() {
+    configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_zero_aia_limits.yaml");
+    assertEquals(0, configuration.getAiaMaxInputSizeInBytes());
+    assertEquals(0, configuration.getAiaTotalTimeout());
   }
 
   @Test

@@ -35,8 +35,10 @@ class AiaDataLoaderFactoryTest extends AbstractTest {
 
     assertEquals(5, ((SimpleHttpGetDataLoader) dataLoader).getFollowRedirects());
     assertEquals(Constant.USER_AGENT_STRING, ((SimpleHttpGetDataLoader) dataLoader).getUserAgent());
-    assertEquals(2345, ((SimpleHttpGetDataLoader) dataLoader).getConnectTimeout());
-    assertEquals(1234, ((SimpleHttpGetDataLoader) dataLoader).getReadTimeout());
+    assertEquals(5000, ((SimpleHttpGetDataLoader) dataLoader).getConnectTimeout());
+    assertEquals(5000, ((SimpleHttpGetDataLoader) dataLoader).getReadTimeout());
+    assertEquals(1024 * 1024, ((SimpleHttpGetDataLoader) dataLoader).getMaxInputSize());
+    assertEquals(10000, ((SimpleHttpGetDataLoader) dataLoader).getTotalTimeout());
   }
 
   @Test
@@ -49,8 +51,28 @@ class AiaDataLoaderFactoryTest extends AbstractTest {
 
     assertEquals(5, ((SimpleHttpGetDataLoader) dataLoader).getFollowRedirects());
     assertEquals(USER_AGENT_STRING, ((SimpleHttpGetDataLoader) dataLoader).getUserAgent());
-    assertEquals(2345, ((SimpleHttpGetDataLoader) dataLoader).getConnectTimeout());
-    assertEquals(1234, ((SimpleHttpGetDataLoader) dataLoader).getReadTimeout());
+    assertEquals(5000, ((SimpleHttpGetDataLoader) dataLoader).getConnectTimeout());
+    assertEquals(5000, ((SimpleHttpGetDataLoader) dataLoader).getReadTimeout());
+    assertEquals(1024 * 1024, ((SimpleHttpGetDataLoader) dataLoader).getMaxInputSize());
+    assertEquals(10000, ((SimpleHttpGetDataLoader) dataLoader).getTotalTimeout());
+  }
+
+  @Test
+  void testDefaultAiaDataLoaderCreatedWithAiaSpecificSettingsWhenConfigured() {
+    configuration.setConnectionTimeout(2345);
+    configuration.setSocketTimeout(1234);
+    configuration.setAiaConnectionTimeout(3456);
+    configuration.setAiaSocketTimeout(4567);
+    configuration.setAiaMaxInputSizeInBytes(5678);
+    configuration.setAiaTotalTimeout(6789);
+
+    DataLoader dataLoader = new AiaDataLoaderFactory(configuration).create();
+    MatcherAssert.assertThat(dataLoader, Matchers.instanceOf(SimpleHttpGetDataLoader.class));
+
+    assertEquals(3456, ((SimpleHttpGetDataLoader) dataLoader).getConnectTimeout());
+    assertEquals(4567, ((SimpleHttpGetDataLoader) dataLoader).getReadTimeout());
+    assertEquals(5678, ((SimpleHttpGetDataLoader) dataLoader).getMaxInputSize());
+    assertEquals(6789, ((SimpleHttpGetDataLoader) dataLoader).getTotalTimeout());
   }
 
   @Test

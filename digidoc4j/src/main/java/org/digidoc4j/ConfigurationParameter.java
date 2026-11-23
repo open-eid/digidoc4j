@@ -17,6 +17,10 @@ public enum ConfigurationParameter {
 
   ConnectionTimeoutInMillis,
   SocketTimeoutInMillis,
+  AiaConnectionTimeoutInMillis("AIA_CONNECTION_TIMEOUT"),
+  AiaSocketTimeoutInMillis("AIA_SOCKET_TIMEOUT"),
+  AiaMaxInputSizeInBytes("AIA_MAX_INPUT_SIZE_IN_BYTES"),
+  AiaTotalTimeoutInMillis("AIA_TOTAL_TIMEOUT"),
   @Deprecated RevocationAndTimestampDeltaInMinutes,
   AllowedTimestampAndOCSPResponseDeltaInMinutes,
   SignatureProfile,

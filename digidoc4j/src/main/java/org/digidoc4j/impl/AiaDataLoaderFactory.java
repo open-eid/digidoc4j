@@ -51,8 +51,10 @@ public class AiaDataLoaderFactory implements DataLoaderFactory {
 
   static DataLoader createDefaultAiaDataLoader(Configuration configuration, String userAgent) {
     SimpleHttpGetDataLoader dataLoader = new SimpleHttpGetDataLoader();
-    dataLoader.setConnectTimeout(configuration.getConnectionTimeout());
-    dataLoader.setReadTimeout(configuration.getSocketTimeout());
+    dataLoader.setConnectTimeout(configuration.getAiaConnectionTimeout());
+    dataLoader.setReadTimeout(configuration.getAiaSocketTimeout());
+    dataLoader.setMaxInputSize(configuration.getAiaMaxInputSizeInBytes());
+    dataLoader.setTotalTimeout(configuration.getAiaTotalTimeout());
     dataLoader.setFollowRedirects(MAX_REDIRECTS_TO_FOLLOW);
     dataLoader.setUserAgent(userAgent);
     return dataLoader;

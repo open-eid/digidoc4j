@@ -109,6 +109,28 @@ import static java.util.Arrays.asList;
  * Default value: 60000  </li>
  * <li>SOCKET_TIMEOUT: TSL HTTP Socket timeout (milliseconds).<br>
  * Default value: 60000  </li>
+ * <li>AIA_CONNECTION_TIMEOUT: HTTP connection timeout (milliseconds) for fetching certificates from AIA URLs.
+ * A value of zero means an infinite timeout. Negative values are not allowed.
+ * Applies only to the default AIA data loader, i.e. has no effect if a custom AIA source factory or (deprecated)
+ * AIA data loader factory is configured.<br>
+ * Default value: 5000</li>
+ * <li>AIA_SOCKET_TIMEOUT: HTTP socket timeout (milliseconds) for fetching certificates from AIA URLs.
+ * A value of zero means an infinite timeout. Negative values are not allowed.
+ * Applies only to the default AIA data loader, i.e. has no effect if a custom AIA source factory or (deprecated)
+ * AIA data loader factory is configured.<br>
+ * Default value: 5000</li>
+ * <li>AIA_MAX_INPUT_SIZE_IN_BYTES: maximum allowed size (in bytes) of a response when fetching certificates from
+ * AIA URLs. A value of zero means unlimited, in which case the response is still limited to what fits into memory.
+ * Negative values are not allowed.
+ * Applies only to the default AIA data loader, i.e. has no effect if a custom AIA source factory or (deprecated)
+ * AIA data loader factory is configured.<br>
+ * Default value: 1048576</li>
+ * <li>AIA_TOTAL_TIMEOUT: maximum total time (milliseconds) for fetching a certificate from an AIA URL, counted from
+ * the start of the request, including following redirects; the request is aborted when the limit is exceeded.
+ * A value of zero means unlimited. Negative values are not allowed.
+ * Applies only to the default AIA data loader, i.e. has no effect if a custom AIA source factory or (deprecated)
+ * AIA data loader factory is configured.<br>
+ * Default value: 10000</li>
  * <li>DIGIDOC_FACTORY_IMPL: Factory implementation.<br>
  * Default value: {@value Constant.DDoc4J#FACTORY_IMPLEMENTATION}</li>
  * <li>DIGIDOC_DF_CACHE_DIR: Temporary directory to use. Default: uses system's default temporary directory</li>
@@ -193,6 +215,9 @@ import static java.util.Arrays.asList;
 public class Configuration implements Serializable {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(Configuration.class);
+  private static final int DEFAULT_AIA_CONNECTION_TIMEOUT_IN_MILLIS = 5 * Constant.ONE_SECOND_IN_MILLISECONDS;
+  private static final int DEFAULT_AIA_SOCKET_TIMEOUT_IN_MILLIS = 5 * Constant.ONE_SECOND_IN_MILLISECONDS;
+  private static final int DEFAULT_AIA_TOTAL_TIMEOUT_IN_MILLIS = 10 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private final Mode mode;
   private transient ExecutorService threadExecutor;
   private TslManager tslManager;
@@ -920,6 +945,117 @@ public class Configuration implements Serializable {
    */
   public int getSocketTimeout() {
     return this.getConfigurationParameter(ConfigurationParameter.SocketTimeoutInMillis, Integer.class);
+  }
+
+  /**
+   * Set HTTP connection timeout for fetching certificates from AIA URLs.
+   * A value of zero means an infinite timeout. Default value: 5000.
+   * <p>
+   * Applies only to the default AIA data loader. Has no effect if a custom AIA source factory is configured via
+   * {@link Configuration#setAiaSourceFactory(AIASourceFactory)} or a custom (deprecated) AIA data loader factory is
+   * configured via {@link Configuration#setAiaDataLoaderFactory(DataLoaderFactory)}.
+   *
+   * @param connectionTimeout connection timeout in milliseconds
+   * @throws ConfigurationException if the specified timeout is negative
+   */
+  public void setAiaConnectionTimeout(int connectionTimeout) {
+    requireNonNegative(ConfigurationParameter.AiaConnectionTimeoutInMillis.fileKey, connectionTimeout);
+    this.setConfigurationParameter(ConfigurationParameter.AiaConnectionTimeoutInMillis, String.valueOf(connectionTimeout));
+  }
+
+  /**
+   * Get HTTP connection timeout for fetching certificates from AIA URLs.
+   * If not set, then the default value of 5000 milliseconds is returned.
+   *
+   * @return connection timeout in milliseconds
+   */
+  public int getAiaConnectionTimeout() {
+    Integer connectionTimeout = this.getConfigurationParameter(ConfigurationParameter.AiaConnectionTimeoutInMillis, Integer.class);
+    return (connectionTimeout != null) ? connectionTimeout : DEFAULT_AIA_CONNECTION_TIMEOUT_IN_MILLIS;
+  }
+
+  /**
+   * Set HTTP socket timeout for fetching certificates from AIA URLs.
+   * A value of zero means an infinite timeout. Default value: 5000.
+   * <p>
+   * Applies only to the default AIA data loader. Has no effect if a custom AIA source factory is configured via
+   * {@link Configuration#setAiaSourceFactory(AIASourceFactory)} or a custom (deprecated) AIA data loader factory is
+   * configured via {@link Configuration#setAiaDataLoaderFactory(DataLoaderFactory)}.
+   *
+   * @param socketTimeoutMilliseconds socket timeout in milliseconds
+   * @throws ConfigurationException if the specified timeout is negative
+   */
+  public void setAiaSocketTimeout(int socketTimeoutMilliseconds) {
+    requireNonNegative(ConfigurationParameter.AiaSocketTimeoutInMillis.fileKey, socketTimeoutMilliseconds);
+    this.setConfigurationParameter(ConfigurationParameter.AiaSocketTimeoutInMillis, String.valueOf(socketTimeoutMilliseconds));
+  }
+
+  /**
+   * Get HTTP socket timeout for fetching certificates from AIA URLs.
+   * If not set, then the default value of 5000 milliseconds is returned.
+   *
+   * @return socket timeout in milliseconds
+   */
+  public int getAiaSocketTimeout() {
+    Integer socketTimeout = this.getConfigurationParameter(ConfigurationParameter.AiaSocketTimeoutInMillis, Integer.class);
+    return (socketTimeout != null) ? socketTimeout : DEFAULT_AIA_SOCKET_TIMEOUT_IN_MILLIS;
+  }
+
+  /**
+   * Set the maximum allowed size (in bytes) of a response when fetching certificates from AIA URLs.
+   * A value of zero means unlimited, in which case the response is still limited to what fits into memory.
+   * <p>
+   * Applies only to the default AIA data loader. Has no effect if a custom AIA source factory is configured via
+   * {@link Configuration#setAiaSourceFactory(AIASourceFactory)} or a custom (deprecated) AIA data loader factory is
+   * configured via {@link Configuration#setAiaDataLoaderFactory(DataLoaderFactory)}.
+   *
+   * @param maxInputSizeInBytes maximum response size in bytes
+   * @throws ConfigurationException if the specified size is negative
+   */
+  public void setAiaMaxInputSizeInBytes(int maxInputSizeInBytes) {
+    requireNonNegative(ConfigurationParameter.AiaMaxInputSizeInBytes.fileKey, maxInputSizeInBytes);
+    this.setConfigurationParameter(ConfigurationParameter.AiaMaxInputSizeInBytes, String.valueOf(maxInputSizeInBytes));
+  }
+
+  /**
+   * Get the maximum allowed size (in bytes) of a response when fetching certificates from AIA URLs.
+   * If not set, then the default value of 1048576 bytes is returned.
+   *
+   * @return maximum response size in bytes, zero if unlimited
+   */
+  public int getAiaMaxInputSizeInBytes() {
+    Integer maxInputSize = this.getConfigurationParameter(ConfigurationParameter.AiaMaxInputSizeInBytes, Integer.class);
+    return (maxInputSize != null) ? maxInputSize : (int) Constant.ONE_MB_IN_BYTES;
+  }
+
+  /**
+   * Set the maximum total time for fetching a certificate from an AIA URL, counted from the start of the request.
+   * A value of zero means unlimited. Default value: 10000.
+   * <p>
+   * The limit applies to the request as a whole, including following redirects. When it is exceeded, the request is
+   * aborted. The precision of the limit depends on the underlying data loader implementation.
+   * <p>
+   * Applies only to the default AIA data loader. Has no effect if a custom AIA source factory is configured via
+   * {@link Configuration#setAiaSourceFactory(AIASourceFactory)} or a custom (deprecated) AIA data loader factory is
+   * configured via {@link Configuration#setAiaDataLoaderFactory(DataLoaderFactory)}.
+   *
+   * @param totalTimeoutMilliseconds total timeout in milliseconds
+   * @throws ConfigurationException if the specified timeout is negative
+   */
+  public void setAiaTotalTimeout(int totalTimeoutMilliseconds) {
+    requireNonNegative(ConfigurationParameter.AiaTotalTimeoutInMillis.fileKey, totalTimeoutMilliseconds);
+    this.setConfigurationParameter(ConfigurationParameter.AiaTotalTimeoutInMillis, String.valueOf(totalTimeoutMilliseconds));
+  }
+
+  /**
+   * Get the maximum total time for fetching a certificate from an AIA URL.
+   * If not set, then the default value of 10000 milliseconds is returned.
+   *
+   * @return total timeout in milliseconds, zero if unlimited
+   */
+  public int getAiaTotalTimeout() {
+    Integer totalTimeout = this.getConfigurationParameter(ConfigurationParameter.AiaTotalTimeoutInMillis, Integer.class);
+    return (totalTimeout != null) ? totalTimeout : DEFAULT_AIA_TOTAL_TIMEOUT_IN_MILLIS;
   }
 
   /**
@@ -2372,6 +2508,14 @@ public class Configuration implements Serializable {
     this.setConfigurationParameterFromFile("TEMP_FILE_MAX_AGE", ConfigurationParameter.TempFileMaxAgeInMillis);
     this.setConfigurationParameterFromFile("CONNECTION_TIMEOUT", ConfigurationParameter.ConnectionTimeoutInMillis);
     this.setConfigurationParameterFromFile("SOCKET_TIMEOUT", ConfigurationParameter.SocketTimeoutInMillis);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaConnectionTimeoutInMillis.fileKey,
+        ConfigurationParameter.AiaConnectionTimeoutInMillis, this::isValidNonNegativeIntegerParameter);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaSocketTimeoutInMillis.fileKey,
+        ConfigurationParameter.AiaSocketTimeoutInMillis, this::isValidNonNegativeIntegerParameter);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaMaxInputSizeInBytes.fileKey,
+        ConfigurationParameter.AiaMaxInputSizeInBytes, this::isValidNonNegativeIntegerParameter);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaTotalTimeoutInMillis.fileKey,
+        ConfigurationParameter.AiaTotalTimeoutInMillis, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile("SIGN_OCSP_REQUESTS", ConfigurationParameter.SignOcspRequests);
     this.setConfigurationParameterFromFile(ConfigurationParameter.LotlTruststoreType);
     this.setConfigurationParameterFromFile("TSL_KEYSTORE_LOCATION", ConfigurationParameter.LotlTruststorePath);
@@ -2562,6 +2706,28 @@ public class Configuration implements Serializable {
       return false;
     }
     return true;
+  }
+
+  private boolean isValidNonNegativeIntegerParameter(String configParameter, String value) {
+    if (!this.isValidIntegerParameter(configParameter, value)) {
+      return false;
+    }
+    if (Integer.parseInt(value) < 0) {
+      this.logError(createNegativeValueErrorMessage(configParameter, value));
+      return false;
+    }
+    return true;
+  }
+
+  private static void requireNonNegative(String configParameter, int value) {
+    if (value < 0) {
+      throw new ConfigurationException(createNegativeValueErrorMessage(configParameter, String.valueOf(value)));
+    }
+  }
+
+  private static String createNegativeValueErrorMessage(String configParameter, String value) {
+    return "Configuration parameter " + configParameter + " should be greater or equal 0"
+        + " but the actual value is: " + value + ".";
   }
 
   private boolean isValidLongParameter(String configParameter, String value) {
