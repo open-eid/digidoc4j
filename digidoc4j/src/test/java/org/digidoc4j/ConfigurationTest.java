@@ -1415,6 +1415,7 @@ class ConfigurationTest extends AbstractTest {
     assertEquals("2468", configuration.getRegistry().get(ConfigurationParameter.AiaSocketTimeoutInMillis).get(0));
     assertEquals("4321", configuration.getRegistry().get(ConfigurationParameter.AiaMaxInputSizeInBytes).get(0));
     assertEquals("8765", configuration.getRegistry().get(ConfigurationParameter.AiaTotalTimeoutInMillis).get(0));
+    assertEquals("7", configuration.getRegistry().get(ConfigurationParameter.AiaMaxCaIssuersUrls).get(0));
     assertEquals("SHA384", configuration.getRegistry().get(ConfigurationParameter.ArchiveTimestampDigestAlgorithm).get(0));
     assertEquals("SHA512", configuration.getRegistry().get(ConfigurationParameter.ArchiveTimestampReferenceDigestAlgorithm).get(0));
 
@@ -1479,6 +1480,7 @@ class ConfigurationTest extends AbstractTest {
     assertEquals(5000, configuration.getAiaSocketTimeout());
     assertEquals(1024 * 1024, configuration.getAiaMaxInputSizeInBytes());
     assertEquals(10000, configuration.getAiaTotalTimeout());
+    assertEquals(3, configuration.getAiaMaxCaIssuersUrls());
   }
 
   @Test
@@ -1490,6 +1492,7 @@ class ConfigurationTest extends AbstractTest {
     assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaSocketTimeoutInMillis));
     assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaMaxInputSizeInBytes));
     assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaTotalTimeoutInMillis));
+    assertFalse(configuration.getRegistry().containsKey(ConfigurationParameter.AiaMaxCaIssuersUrls));
   }
 
   @Test
@@ -1508,10 +1511,12 @@ class ConfigurationTest extends AbstractTest {
     configuration.setAiaSocketTimeout(4567);
     configuration.setAiaMaxInputSizeInBytes(5678);
     configuration.setAiaTotalTimeout(6789);
+    configuration.setAiaMaxCaIssuersUrls(4);
     assertEquals(3456, configuration.getAiaConnectionTimeout());
     assertEquals(4567, configuration.getAiaSocketTimeout());
     assertEquals(5678, configuration.getAiaMaxInputSizeInBytes());
     assertEquals(6789, configuration.getAiaTotalTimeout());
+    assertEquals(4, configuration.getAiaMaxCaIssuersUrls());
     assertEquals(2345, configuration.getConnectionTimeout());
     assertEquals(1234, configuration.getSocketTimeout());
   }
@@ -1523,6 +1528,7 @@ class ConfigurationTest extends AbstractTest {
     assertEquals(1000, configuration.getAiaSocketTimeout());
     assertEquals(2048, configuration.getAiaMaxInputSizeInBytes());
     assertEquals(5000, configuration.getAiaTotalTimeout());
+    assertEquals(2, configuration.getAiaMaxCaIssuersUrls());
     assertEquals(4000, configuration.getConnectionTimeout());
     assertEquals(2000, configuration.getSocketTimeout());
   }
@@ -1534,6 +1540,7 @@ class ConfigurationTest extends AbstractTest {
     assertEquals(5000, configuration.getAiaSocketTimeout());
     assertEquals(1024 * 1024, configuration.getAiaMaxInputSizeInBytes());
     assertEquals(10000, configuration.getAiaTotalTimeout());
+    assertEquals(3, configuration.getAiaMaxCaIssuersUrls());
   }
 
   @Test
@@ -1622,6 +1629,31 @@ class ConfigurationTest extends AbstractTest {
   }
 
   @Test
+  void loadInvalidAiaMaxCaIssuersUrlsFromFile() {
+    String expectedErrorMessage = "Configuration parameter AIA_MAX_CA_ISSUERS_URLS " +
+            "should have an integer value but the actual value is: invalidValue.";
+
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_invalid_aia_max_ca_issuers_urls.yaml")
+    );
+
+    assertThat(exception.getMessage(), containsString(expectedErrorMessage));
+  }
+
+  @Test
+  void setNegativeAiaMaxCaIssuersUrlsFromCode_throwsException() {
+    ConfigurationException exception = assertThrows(
+            ConfigurationException.class,
+            () -> configuration.setAiaMaxCaIssuersUrls(-1)
+    );
+
+    assertEquals("Configuration parameter AIA_MAX_CA_ISSUERS_URLS should be greater or equal 0 " +
+            "but the actual value is: -1.", exception.getMessage());
+    assertEquals(3, configuration.getAiaMaxCaIssuersUrls());
+  }
+
+  @Test
   void loadNegativeAiaLimitsFromFile_throwsException() {
     ConfigurationException exception = assertThrows(
             ConfigurationException.class,
@@ -1632,14 +1664,18 @@ class ConfigurationTest extends AbstractTest {
             "Configuration parameter AIA_MAX_INPUT_SIZE_IN_BYTES should be greater or equal 0 but the actual value is: -1."));
     assertThat(exception.getMessage(), containsString(
             "Configuration parameter AIA_TOTAL_TIMEOUT should be greater or equal 0 but the actual value is: -2."));
+    assertThat(exception.getMessage(), containsString(
+            "Configuration parameter AIA_MAX_CA_ISSUERS_URLS should be greater or equal 0 but the actual value is: -3."));
   }
 
   @Test
   void setZeroAiaLimitsFromCode_meansUnlimited() {
     configuration.setAiaMaxInputSizeInBytes(0);
     configuration.setAiaTotalTimeout(0);
+    configuration.setAiaMaxCaIssuersUrls(0);
     assertEquals(0, configuration.getAiaMaxInputSizeInBytes());
     assertEquals(0, configuration.getAiaTotalTimeout());
+    assertEquals(0, configuration.getAiaMaxCaIssuersUrls());
   }
 
   @Test
@@ -1647,6 +1683,7 @@ class ConfigurationTest extends AbstractTest {
     configuration.loadConfiguration("src/test/resources/testFiles/yaml-configurations/digidoc_test_conf_zero_aia_limits.yaml");
     assertEquals(0, configuration.getAiaMaxInputSizeInBytes());
     assertEquals(0, configuration.getAiaTotalTimeout());
+    assertEquals(0, configuration.getAiaMaxCaIssuersUrls());
   }
 
   @Test

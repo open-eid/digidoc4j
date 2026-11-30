@@ -131,6 +131,13 @@ import static java.util.Arrays.asList;
  * Applies only to the default AIA data loader, i.e. has no effect if a custom AIA source factory or (deprecated)
  * AIA data loader factory is configured.<br>
  * Default value: 10000</li>
+ * <li>AIA_MAX_CA_ISSUERS_URLS: maximum number of distinct CA issuers URLs of a single certificate that are tried when
+ * fetching its issuer certificate from AIA. Duplicate URLs are not counted. If a certificate has more distinct URLs,
+ * only the first ones are tried and a warning is logged. With the default AIA data loader, only HTTP and HTTPS URLs
+ * are tried and counted. A value of zero means unlimited. Negative values are not allowed.
+ * Applies whenever the AIA source is created by DigiDoc4J, i.e. has no effect if a custom AIA source factory is
+ * configured.<br>
+ * Default value: 3</li>
  * <li>DIGIDOC_FACTORY_IMPL: Factory implementation.<br>
  * Default value: {@value Constant.DDoc4J#FACTORY_IMPLEMENTATION}</li>
  * <li>DIGIDOC_DF_CACHE_DIR: Temporary directory to use. Default: uses system's default temporary directory</li>
@@ -218,6 +225,7 @@ public class Configuration implements Serializable {
   private static final int DEFAULT_AIA_CONNECTION_TIMEOUT_IN_MILLIS = 5 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private static final int DEFAULT_AIA_SOCKET_TIMEOUT_IN_MILLIS = 5 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private static final int DEFAULT_AIA_TOTAL_TIMEOUT_IN_MILLIS = 10 * Constant.ONE_SECOND_IN_MILLISECONDS;
+  private static final int DEFAULT_AIA_MAX_CA_ISSUERS_URLS = 3;
   private final Mode mode;
   private transient ExecutorService threadExecutor;
   private TslManager tslManager;
@@ -1056,6 +1064,38 @@ public class Configuration implements Serializable {
   public int getAiaTotalTimeout() {
     Integer totalTimeout = this.getConfigurationParameter(ConfigurationParameter.AiaTotalTimeoutInMillis, Integer.class);
     return (totalTimeout != null) ? totalTimeout : DEFAULT_AIA_TOTAL_TIMEOUT_IN_MILLIS;
+  }
+
+  /**
+   * Set the maximum number of distinct CA issuers URLs of a single certificate that are tried when fetching its issuer
+   * certificate from AIA. A value of zero means unlimited. Default value: 3.
+   * <p>
+   * The URLs are tried in the order they appear in the certificate, until one of them succeeds. Duplicate URLs are not
+   * counted. If a certificate has more distinct URLs than allowed, only the first ones are tried and a warning is
+   * logged. With the default AIA data loader, only HTTP and HTTPS URLs are tried and counted.
+   * <p>
+   * Applies whenever the AIA source is created by DigiDoc4J. Has no effect if a custom AIA source factory is configured
+   * via {@link Configuration#setAiaSourceFactory(AIASourceFactory)}; in this case, limiting the AIA requests is the
+   * responsibility of the custom AIA source.
+   *
+   * @param maxCaIssuersUrls maximum number of distinct CA issuers URLs per certificate
+   * @throws ConfigurationException if the specified number is negative
+   */
+  public void setAiaMaxCaIssuersUrls(int maxCaIssuersUrls) {
+    requireNonNegative(ConfigurationParameter.AiaMaxCaIssuersUrls.fileKey, maxCaIssuersUrls);
+    this.setConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersUrls, String.valueOf(maxCaIssuersUrls));
+  }
+
+  /**
+   * Get the maximum number of distinct CA issuers URLs of a single certificate that are tried when fetching its issuer
+   * certificate from AIA.
+   * If not set, then the default value of 3 is returned.
+   *
+   * @return maximum number of distinct CA issuers URLs per certificate, zero if unlimited
+   */
+  public int getAiaMaxCaIssuersUrls() {
+    Integer maxCaIssuersUrls = this.getConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersUrls, Integer.class);
+    return (maxCaIssuersUrls != null) ? maxCaIssuersUrls : DEFAULT_AIA_MAX_CA_ISSUERS_URLS;
   }
 
   /**
@@ -2516,6 +2556,8 @@ public class Configuration implements Serializable {
         ConfigurationParameter.AiaMaxInputSizeInBytes, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile(ConfigurationParameter.AiaTotalTimeoutInMillis.fileKey,
         ConfigurationParameter.AiaTotalTimeoutInMillis, this::isValidNonNegativeIntegerParameter);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaMaxCaIssuersUrls.fileKey,
+        ConfigurationParameter.AiaMaxCaIssuersUrls, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile("SIGN_OCSP_REQUESTS", ConfigurationParameter.SignOcspRequests);
     this.setConfigurationParameterFromFile(ConfigurationParameter.LotlTruststoreType);
     this.setConfigurationParameterFromFile("TSL_KEYSTORE_LOCATION", ConfigurationParameter.LotlTruststorePath);
