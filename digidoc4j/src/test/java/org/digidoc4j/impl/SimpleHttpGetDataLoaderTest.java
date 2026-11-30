@@ -20,11 +20,14 @@ import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import eu.europa.esig.dss.model.x509.CertificateToken;
 import eu.europa.esig.dss.spi.DSSUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.SystemDefaultDnsResolver;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
 import org.hamcrest.Matcher;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.hamcrest.collection.IsIterableContainingInOrder;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
@@ -45,8 +48,10 @@ import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
@@ -105,6 +110,11 @@ class SimpleHttpGetDataLoaderTest {
     mockedAppender = (Appender<ILoggingEvent>) Mockito.mock(Appender.class);
     logger.addAppender(mockedAppender);
     logger.setLevel(Level.DEBUG);
+  }
+
+  @AfterEach
+  void restoreDelegateDnsResolver() {
+    SimpleHttpGetDataLoader.delegateDnsResolver = SystemDefaultDnsResolver.INSTANCE;
   }
 
 
@@ -598,6 +608,188 @@ class SimpleHttpGetDataLoaderTest {
   }
 
   @Test
+  void requestShouldTryNextAddressWhenConnectingFails() throws Exception {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    // Nothing answers at the first address, and the server is reachable only at the second address of the same family
+    mockDelegateDnsResolver(ipv4Address(1), InetAddress.getByName("127.0.0.1"));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setConnectTimeout(500);
+
+    byte[] response = dataLoader.request("http://aia.test:" + wireMock.getPort() + REQUEST_PATH, true);
+
+    assertArrayEquals(MOCK_RESPONSE, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldStartFromFirstAddressAfterRedirect() throws Exception {
+    // The host names are not used by other tests, so no pooled connection is reused and both host names are resolved
+    String redirectingHost = "redirecting.aia.test";
+    String redirectedHost = "redirected.aia.test";
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(HttpURLConnection.HTTP_MOVED_TEMP)
+            .withHeader(LOCATION_HEADER, "http://" + redirectedHost + ":" + wireMock.getPort() + REDIRECT_PATH)));
+    wireMock.stubFor(get(REDIRECT_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    // The server is reachable only at the second address of the first host and at the first address of the second host
+    DnsResolver delegateDnsResolver = Mockito.mock(DnsResolver.class);
+    Mockito.doReturn(new InetAddress[]{ipv4Address(1), InetAddress.getByName("127.0.0.1")})
+            .when(delegateDnsResolver).resolve(redirectingHost);
+    Mockito.doReturn(new InetAddress[]{InetAddress.getByName("127.0.0.1"), ipv4Address(1)})
+            .when(delegateDnsResolver).resolve(redirectedHost);
+    SimpleHttpGetDataLoader.delegateDnsResolver = delegateDnsResolver;
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(1);
+    dataLoader.setConnectTimeout(500);
+
+    byte[] response = dataLoader.request("http://" + redirectingHost + ":" + wireMock.getPort() + REQUEST_PATH, true);
+
+    assertArrayEquals(MOCK_RESPONSE, response);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REDIRECT_PATH)));
+  }
+
+  @Test
+  void requestShouldResolveHostNameWithSingleAddressDnsResolver() throws Exception {
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withBody(MOCK_RESPONSE)));
+    DnsResolver delegateDnsResolver = Mockito.mock(DnsResolver.class);
+    Mockito.doReturn(new InetAddress[]{InetAddress.getLoopbackAddress()}).when(delegateDnsResolver).resolve("aia.test");
+    SimpleHttpGetDataLoader.delegateDnsResolver = delegateDnsResolver;
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+
+    byte[] response = dataLoader.request("http://aia.test:" + wireMock.getPort() + REQUEST_PATH, true);
+
+    assertArrayEquals(MOCK_RESPONSE, response);
+    Mockito.verify(delegateDnsResolver).resolve("aia.test");
+  }
+
+  @Test
+  void requestShouldNotConnectWhenTotalTimeoutIsReachedWhileResolvingHostName() throws Exception {
+    try (ServerSocket serverSocket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      DnsResolver delegateDnsResolver = Mockito.mock(DnsResolver.class);
+      Mockito.doAnswer(invocation -> {
+        Thread.sleep(1000);
+        return new InetAddress[]{InetAddress.getLoopbackAddress()};
+      }).when(delegateDnsResolver).resolve("aia.test");
+      SimpleHttpGetDataLoader.delegateDnsResolver = delegateDnsResolver;
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setTotalTimeout(300);
+      String url = "http://aia.test:" + serverSocket.getLocalPort() + REQUEST_PATH;
+
+      IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+
+      assertEquals("Failed to read from '" + url + "': Total timeout of 300 ms exceeded", exception.getMessage());
+      ArgumentCaptor<ILoggingEvent> logEvents = ArgumentCaptor.forClass(ILoggingEvent.class);
+      Mockito.verify(mockedAppender, Mockito.atLeastOnce()).doAppend(logEvents.capture());
+      assertTrue(logEvents.getAllValues().stream().anyMatch(event -> event.getLevel() == Level.WARN
+              && event.getFormattedMessage().startsWith("Resolving host name 'aia.test' took ")),
+              "Should log that the total timeout was exceeded while resolving the host name");
+      // A connection made after resolving the host name would be waiting in the backlog of the server socket
+      serverSocket.setSoTimeout(500);
+      assertThrows(SocketTimeoutException.class, serverSocket::accept);
+    }
+  }
+
+  @Test
+  void requestShouldNotTryNextAddressWhenTotalTimeoutIsReached() throws Exception {
+    // Both addresses lead to the same server, which accepts the connection but never answers the TLS handshake
+    try (ServerSocket serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+      Thread server = new Thread(() -> acceptAndStaySilent(serverSocket));
+      server.setDaemon(true);
+      server.start();
+      mockDelegateDnsResolver(InetAddress.getByName("127.0.0.1"), InetAddress.getByName("127.0.0.1"));
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setConnectTimeout(10000);
+      dataLoader.setReadTimeout(10000);
+      dataLoader.setTotalTimeout(500);
+      String url = "https://aia.test:" + serverSocket.getLocalPort() + REQUEST_PATH;
+
+      IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+
+      assertEquals("Failed to read from '" + url + "': Total timeout of 500 ms exceeded", exception.getMessage());
+      // The server thread ends when the first connection is closed; a connection to the second address would be
+      // waiting in the backlog of the server socket
+      server.join(5000);
+      assertFalse(server.isAlive());
+      serverSocket.setSoTimeout(500);
+      assertThrows(SocketTimeoutException.class, serverSocket::accept);
+    }
+  }
+
+  @Test
+  void requestShouldTryNextAddressWhenTlsHandshakeFails() throws Exception {
+    // Both addresses lead to the same server, which answers the first TLS handshake with something other than TLS and
+    // never answers the second one
+    try (ServerSocket serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+      CountDownLatch secondConnectionAccepted = new CountDownLatch(1);
+      Thread server = new Thread(() -> {
+        try (Socket socket = serverSocket.accept()) {
+          socket.getInputStream().read(new byte[1024]);
+          socket.getOutputStream().write("HTTP/1.1 400 Bad Request\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+          socket.getOutputStream().flush();
+          while (socket.getInputStream().read() >= 0) {
+            // Wait for the client to close the connection
+          }
+        } catch (IOException e) {
+          // The client has closed the connection
+        }
+        try (Socket ignored = serverSocket.accept()) {
+          secondConnectionAccepted.countDown();
+        } catch (IOException e) {
+          // The server socket has been closed
+        }
+      });
+      server.setDaemon(true);
+      server.start();
+      mockDelegateDnsResolver(InetAddress.getByName("127.0.0.1"), InetAddress.getByName("127.0.0.1"));
+      SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+      dataLoader.setConnectTimeout(10000);
+      dataLoader.setReadTimeout(10000);
+      dataLoader.setTotalTimeout(1000);
+      String url = "https://aia.test:" + serverSocket.getLocalPort() + REQUEST_PATH;
+
+      assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+
+      assertTrue(secondConnectionAccepted.await(5, TimeUnit.SECONDS), "Second address should be connected to");
+    }
+  }
+
+  @Test
+  void requestShouldNotTryNextAddressWhenReadTimeoutIsReached() throws Exception {
+    // The host name is not used by other tests, so no pooled connection is reused and the host name is resolved
+    String host = "read-timeout.aia.test";
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(200).withFixedDelay(1000)));
+    // Both addresses lead to the server, so trying the next address would resolve the host name and request again
+    DnsResolver delegateDnsResolver = mockDelegateDnsResolver(host,
+            InetAddress.getByName("127.0.0.1"), InetAddress.getByName("127.0.0.1"));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    dataLoader.setReadTimeout(300);
+    String url = "http://" + host + ":" + wireMock.getPort() + REQUEST_PATH;
+
+    IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+
+    assertEquals("Failed to read from '" + url + "': Read timed out", exception.getMessage());
+    Mockito.verify(delegateDnsResolver, Mockito.times(1)).resolve(host);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
+  void requestShouldNotTryNextAddressOnServerError() throws Exception {
+    // The host name is not used by other tests, so no pooled connection is reused and the host name is resolved
+    String host = "server-error.aia.test";
+    wireMock.stubFor(get(REQUEST_PATH).willReturn(WireMock.aResponse().withStatus(500)));
+    // Both addresses lead to the server, so trying the next address would resolve the host name and request again
+    DnsResolver delegateDnsResolver = mockDelegateDnsResolver(host,
+            InetAddress.getByName("127.0.0.1"), InetAddress.getByName("127.0.0.1"));
+    SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
+    String url = "http://" + host + ":" + wireMock.getPort() + REQUEST_PATH;
+
+    IllegalStateException exception = assertThrows(IllegalStateException.class, () -> dataLoader.request(url, true));
+
+    assertEquals(String.format("Failed to read from '%s': Server returned HTTP response code: 500 for URL: %s",
+            url, url), exception.getMessage());
+    Mockito.verify(delegateDnsResolver, Mockito.times(1)).resolve(host);
+    wireMock.verify(1, getRequestedFor(urlEqualTo(REQUEST_PATH)));
+  }
+
+  @Test
   void setTotalTimeoutShouldFailOnNegativeValue() {
     SimpleHttpGetDataLoader dataLoader = createDataLoader(0);
     IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
@@ -995,6 +1187,22 @@ class SimpleHttpGetDataLoaderTest {
     assertInstanceOf(IOException.class, exception.getCause());
     MatcherAssert.assertThat("Request should not wait for the read timeout", exception.getCause(),
             Matchers.not(Matchers.instanceOf(java.net.SocketTimeoutException.class)));
+  }
+
+  private static InetAddress ipv4Address(int lastByte) throws UnknownHostException {
+    return InetAddress.getByAddress("aia.test", new byte[]{(byte) 192, 0, 2, (byte) lastByte});
+  }
+
+  private static void mockDelegateDnsResolver(InetAddress... addresses) throws UnknownHostException {
+    mockDelegateDnsResolver("aia.test", addresses);
+  }
+
+  private static DnsResolver mockDelegateDnsResolver(String host, InetAddress... addresses)
+          throws UnknownHostException {
+    DnsResolver delegateDnsResolver = Mockito.mock(DnsResolver.class);
+    Mockito.doReturn(addresses).when(delegateDnsResolver).resolve(host);
+    SimpleHttpGetDataLoader.delegateDnsResolver = delegateDnsResolver;
+    return delegateDnsResolver;
   }
 
   private static SimpleHttpGetDataLoader createDataLoader(int followRedirects) {

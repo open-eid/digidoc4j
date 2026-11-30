@@ -127,6 +127,8 @@ import static java.util.Arrays.asList;
  * Default value: 1048576</li>
  * <li>AIA_TOTAL_TIMEOUT: maximum total time (milliseconds) for fetching a certificate from an AIA URL, counted from
  * the start of the request, including following redirects; the request is aborted when the limit is exceeded.
+ * Resolving the host name cannot be aborted and is bounded only by the resolver of the operating system; if the limit
+ * is exceeded meanwhile, no connection is attempted.
  * A value of zero means unlimited. Negative values are not allowed.
  * Applies only to the default AIA data loader, i.e. has no effect if a custom AIA source factory or (deprecated)
  * AIA data loader factory is configured.<br>
@@ -1041,7 +1043,9 @@ public class Configuration implements Serializable {
    * A value of zero means unlimited. Default value: 10000.
    * <p>
    * The limit applies to the request as a whole, including following redirects. When it is exceeded, the request is
-   * aborted. The precision of the limit depends on the underlying data loader implementation.
+   * aborted. Resolving the host name cannot be aborted and is bounded only by the resolver of the operating system; if
+   * the limit is exceeded meanwhile, no connection is attempted. The precision of the limit depends on the underlying
+   * data loader implementation.
    * <p>
    * Applies only to the default AIA data loader. Has no effect if a custom AIA source factory is configured via
    * {@link Configuration#setAiaSourceFactory(AIASourceFactory)} or a custom (deprecated) AIA data loader factory is

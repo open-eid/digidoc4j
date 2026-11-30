@@ -13,6 +13,9 @@ package org.digidoc4j.impl;
 import eu.europa.esig.dss.spi.client.http.DataLoader;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hc.client5.http.ConnectTimeoutException;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.SystemDefaultDnsResolver;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
@@ -34,17 +37,21 @@ import org.apache.hc.core5.util.Timeout;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.SSLException;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.MalformedURLException;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
@@ -84,6 +91,18 @@ class SimpleHttpGetDataLoader implements DataLoader {
   private static final int MAX_HEADER_COUNT = 100;
   private static final TimeValue MAX_IDLE_CONNECTION_TIME = TimeValue.ofSeconds(5);
   private static final TimeValue VALIDATE_CONNECTION_AFTER_INACTIVITY = TimeValue.ofSeconds(1);
+
+  /**
+   * The total timeout canceller of the request being executed in the current thread, so that the DNS resolver and
+   * the TLS socket strategy can stop the request if the total timeout has been exceeded before they are called, and
+   * the DNS resolver can select the address to be tried.
+   */
+  private static final ThreadLocal<TotalTimeoutCanceller> CURRENT_CANCELLER = new ThreadLocal<>();
+
+  /**
+   * Resolves host names before {@link SingleAddressDnsResolver} selects the address to be tried. Replaceable in tests.
+   */
+  static volatile DnsResolver delegateDnsResolver = SystemDefaultDnsResolver.INSTANCE;
 
   /**
    * HTTP clients shared by all instances of this data loader, so that connections are reused across requests, like
@@ -251,8 +270,10 @@ class SimpleHttpGetDataLoader implements DataLoader {
    * reading the response body, including the chunked transfer coding metadata and trailers. When the total timeout is
    * exceeded, the request is aborted by closing its connection. This prevents a server from keeping a request alive
    * indefinitely by sending the response slowly enough to never trigger the read timeout.
-   * Resolving the host name cannot be aborted and is bounded only by the system resolver.
-   * A value of zero is interpreted as unlimited.
+   * Resolving the host name cannot be aborted and is bounded only by the system resolver, but if the total timeout is
+   * exceeded meanwhile, no connection is attempted afterwards. The addresses of a host are tried one by one, each with
+   * the full connect timeout, and no further address is tried once the total timeout has been exceeded.
+   * A value of zero is interpreted as unlimited, in which case nothing limits the number of addresses tried.
    * @param totalTimeout total timeout value in milliseconds
    * @throws IllegalArgumentException if the specified timeout is negative
    */
@@ -277,6 +298,7 @@ class SimpleHttpGetDataLoader implements DataLoader {
     ScheduledFuture<?> totalTimeoutTask = totalTimeout > 0
             ? SCHEDULER.schedule(canceller, totalTimeout, TimeUnit.MILLISECONDS)
             : null;
+    CURRENT_CANCELLER.set(canceller);
     try {
       byte[] response = request(sharedHttpClient.httpClient, getHttpUrl(url, Optional.empty()), canceller);
       // A response of unspecified size, whose connection was closed by the canceller, may appear to be complete
@@ -295,6 +317,7 @@ class SimpleHttpGetDataLoader implements DataLoader {
       }
       throw new IllegalStateException("Failed to read from '" + url + "': " + failure.getMessage(), failure);
     } finally {
+      CURRENT_CANCELLER.remove();
       if (totalTimeoutTask != null) totalTimeoutTask.cancel(false);
       // The connection may have been returned to the pool, so make sure it is closed if it is not reused
       sharedHttpClient.scheduleIdleConnectionCleanup();
@@ -302,13 +325,24 @@ class SimpleHttpGetDataLoader implements DataLoader {
   }
 
   private byte[] request(CloseableHttpClient httpClient, URL url, TotalTimeoutCanceller canceller) throws IOException {
-    for (int redirects = 0; ; ++redirects) {
+    for (int redirects = 0; ; ) {
       HttpGet request = createRequest(url);
       if (!canceller.setCurrentRequest(request)) {
-        // The total timeout was exceeded before this request (e.g. a redirect) could be started
+        // The total timeout was exceeded before this request (e.g. a redirect or the next address) could be started
         throw new SocketTimeoutException(createTotalTimeoutExceededMessage());
       }
-      ClassicHttpResponse response = httpClient.executeOpen(null, request, null);
+      ClassicHttpResponse response;
+      try {
+        response = httpClient.executeOpen(null, request, null);
+      } catch (SocketException | ConnectTimeoutException | SSLException e) {
+        // After the total timeout, the failure is reported as such and no further address is tried
+        if (!canceller.isTimedOut() && canceller.tryNextAddress()) {
+          LOGGER.debug("Connecting to '{}' failed, trying the next address of the host: {}", url, e.toString());
+          continue;
+        }
+        throw e;
+      }
+      canceller.resetAddressIndex();
       // Closing a response that has not been read completely would read the rest of it in order to reuse the
       // connection, so the connection is discarded instead, unless there is nothing left to read
       boolean discardConnection = true;
@@ -322,6 +356,7 @@ class SimpleHttpGetDataLoader implements DataLoader {
             LOGGER.debug("Received HTTP {} from '{}', redirecting to '{}'", httpStatus, url, redirectUrl.getValue());
             url = getHttpUrl(redirectUrl.getValue(), Optional.of(url));
             discardConnection = response.getEntity() != null && response.getEntity().getContentLength() != 0L;
+            ++redirects;
             continue;
           }
         }
@@ -502,6 +537,15 @@ class SimpleHttpGetDataLoader implements DataLoader {
   }
 
   /**
+   * Tells whether the total timeout of the request being executed in the current thread has been exceeded.
+   * Returns {@code false} if no request is being executed in the current thread.
+   */
+  private static boolean isCurrentRequestTimedOut() {
+    TotalTimeoutCanceller canceller = CURRENT_CANCELLER.get();
+    return canceller != null && canceller.isTimedOut();
+  }
+
+  /**
    * An HTTP client with a connection pool. The proxy and TLS settings are taken from the JVM defaults and system
    * properties at the time of each connection, like {@link HttpURLConnection} does.
    * The pool does not limit the number of connections, so that slow servers cannot exhaust it.
@@ -514,8 +558,15 @@ class SimpleHttpGetDataLoader implements DataLoader {
 
     SharedHttpClient(int connectTimeout) {
       connectionManager = PoolingHttpClientConnectionManagerBuilder.create()
-              .setTlsSocketStrategy((socket, target, port, attachment, context) ->
-                      DefaultClientTlsStrategy.createSystemDefault().upgrade(socket, target, port, attachment, context))
+              .setDnsResolver(SingleAddressDnsResolver.INSTANCE)
+              .setTlsSocketStrategy((socket, target, port, attachment, context) -> {
+                if (isCurrentRequestTimedOut()) {
+                  // The request was aborted after the socket was created but before it was bound to the connection,
+                  // so aborting did not close the socket, and nothing would abort this handshake anymore
+                  throw new IllegalStateException("Total timeout exceeded before TLS handshake");
+                }
+                return DefaultClientTlsStrategy.createSystemDefault().upgrade(socket, target, port, attachment, context);
+              })
               .setDefaultConnectionConfig(ConnectionConfig.custom()
                       .setConnectTimeout(Timeout.ofMilliseconds(connectTimeout))
                       // Requests are not retried, so check that a reused connection has not been closed by the server
@@ -562,13 +613,81 @@ class SimpleHttpGetDataLoader implements DataLoader {
   }
 
   /**
+   * Resolves host names and returns only the address to be tried by the current connection attempt (see
+   * {@link TotalTimeoutCanceller#selectAddress(InetAddress[])}). The HTTP client would try all returned addresses one
+   * by one, each with the full connect timeout, without checking whether the request has been aborted in between, so
+   * the next address is tried by a new request of {@link SimpleHttpGetDataLoader} instead, after checking the total
+   * timeout.
+   * Resolving a host name cannot be aborted, so if the total timeout of the current request is exceeded meanwhile, the
+   * request is stopped before connecting.
+   */
+  static final class SingleAddressDnsResolver implements DnsResolver {
+
+    static final SingleAddressDnsResolver INSTANCE = new SingleAddressDnsResolver();
+
+    @Override
+    public InetAddress[] resolve(String host) throws UnknownHostException {
+      long start = System.nanoTime();
+      InetAddress[] addresses = delegateDnsResolver.resolve(host);
+      if (isCurrentRequestTimedOut()) {
+        // The request fails with a total timeout message that does not tell that the time was spent on resolving
+        LOGGER.warn("Resolving host name '{}' took {} ms and the total timeout was exceeded meanwhile,"
+                + " no connection is attempted", host, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        // A DNS resolver may only throw UnknownHostException, which the request reports as a total timeout failure
+        throw new UnknownHostException("Total timeout exceeded while resolving host name: " + host);
+      }
+      TotalTimeoutCanceller canceller = CURRENT_CANCELLER.get();
+      return new InetAddress[] {canceller == null ? addresses[0] : canceller.selectAddress(addresses)};
+    }
+
+    @Override
+    public String resolveCanonicalHostname(String host) throws UnknownHostException {
+      return delegateDnsResolver.resolveCanonicalHostname(host);
+    }
+  }
+
+  /**
    * Aborts the request in progress when the total timeout is exceeded. Cancelling a request closes its connection
-   * immediately, which makes any blocked connect, TLS handshake or read fail, whichever phase the request is in.
+   * immediately, which makes a blocked connect, TLS handshake or read fail. A host name being resolved cannot be
+   * aborted (see {@link SingleAddressDnsResolver}).
+   * Also keeps track of which address of the host the current connection attempt uses. The address position is read
+   * and changed only by the thread executing the request.
    */
   static final class TotalTimeoutCanceller implements Runnable {
 
     private HttpUriRequestBase currentRequest;
     private boolean timedOut;
+    private int addressIndex;
+    private boolean hasUntriedAddresses;
+
+    /**
+     * Selects the address to be tried by the current connection attempt from the resolved addresses of the host.
+     */
+    InetAddress selectAddress(InetAddress[] addresses) {
+      int index = Math.min(addressIndex, addresses.length - 1);
+      hasUntriedAddresses = index + 1 < addresses.length;
+      return addresses[index];
+    }
+
+    /**
+     * Moves on to the next address of the host after a failed connection attempt.
+     *
+     * @return {@code true} if the host has an address that has not been tried yet, {@code false} otherwise
+     */
+    boolean tryNextAddress() {
+      if (!hasUntriedAddresses) {
+        return false;
+      }
+      ++addressIndex;
+      return true;
+    }
+
+    /**
+     * Starts from the first address again, e.g. for the host of a redirect.
+     */
+    void resetAddressIndex() {
+      addressIndex = 0;
+    }
 
     /**
      * Registers the request that is about to be executed, unless the total timeout has already been exceeded.
@@ -581,6 +700,8 @@ class SimpleHttpGetDataLoader implements DataLoader {
         return false;
       }
       currentRequest = request;
+      // An attempt that does not resolve the host name (e.g. uses a pooled connection) has no next address
+      hasUntriedAddresses = false;
       return true;
     }
 
