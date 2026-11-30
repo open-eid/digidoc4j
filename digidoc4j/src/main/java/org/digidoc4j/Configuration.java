@@ -140,6 +140,14 @@ import static java.util.Arrays.asList;
  * Applies whenever the AIA source is created by DigiDoc4J, i.e. has no effect if a custom AIA source factory is
  * configured.<br>
  * Default value: 3</li>
+ * <li>AIA_MAX_CA_ISSUERS_CHAIN_LENGTH: maximum number of issuer certificates that are fetched from AIA one after
+ * another when building a certificate chain: the issuer of a certificate, the issuer of that issuer, and so on.
+ * Certificates that are not fetched from AIA are not counted. When the limit is reached, the issuer of the last
+ * fetched certificate is not fetched from AIA and a warning is logged. A value of zero means unlimited. Negative
+ * values are not allowed.
+ * Applies whenever the AIA source is created by DigiDoc4J, i.e. has no effect if a custom AIA source factory is
+ * configured.<br>
+ * Default value: 5</li>
  * <li>DIGIDOC_FACTORY_IMPL: Factory implementation.<br>
  * Default value: {@value Constant.DDoc4J#FACTORY_IMPLEMENTATION}</li>
  * <li>DIGIDOC_DF_CACHE_DIR: Temporary directory to use. Default: uses system's default temporary directory</li>
@@ -228,6 +236,7 @@ public class Configuration implements Serializable {
   private static final int DEFAULT_AIA_SOCKET_TIMEOUT_IN_MILLIS = 5 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private static final int DEFAULT_AIA_TOTAL_TIMEOUT_IN_MILLIS = 10 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private static final int DEFAULT_AIA_MAX_CA_ISSUERS_URLS = 3;
+  private static final int DEFAULT_AIA_MAX_CA_ISSUERS_CHAIN_LENGTH = 5;
   private final Mode mode;
   private transient ExecutorService threadExecutor;
   private TslManager tslManager;
@@ -1100,6 +1109,39 @@ public class Configuration implements Serializable {
   public int getAiaMaxCaIssuersUrls() {
     Integer maxCaIssuersUrls = this.getConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersUrls, Integer.class);
     return (maxCaIssuersUrls != null) ? maxCaIssuersUrls : DEFAULT_AIA_MAX_CA_ISSUERS_URLS;
+  }
+
+  /**
+   * Set the maximum number of issuer certificates that are fetched from AIA one after another when building a
+   * certificate chain. A value of zero means unlimited. Default value: 5.
+   * <p>
+   * If the issuer of a certificate is fetched from AIA and the issuer of that issuer certificate has to be fetched
+   * from AIA as well, and so on, then at most the specified number of such certificates are fetched. Certificates that
+   * are not fetched from AIA are not counted. When the limit is reached, the issuer of the last fetched certificate is
+   * not fetched from AIA and a warning is logged.
+   * <p>
+   * Applies whenever the AIA source is created by DigiDoc4J. Has no effect if a custom AIA source factory is configured
+   * via {@link Configuration#setAiaSourceFactory(AIASourceFactory)}; in this case, limiting the AIA requests is the
+   * responsibility of the custom AIA source.
+   *
+   * @param maxCaIssuersChainLength maximum number of issuer certificates fetched from AIA one after another
+   * @throws ConfigurationException if the specified number is negative
+   */
+  public void setAiaMaxCaIssuersChainLength(int maxCaIssuersChainLength) {
+    requireNonNegative(ConfigurationParameter.AiaMaxCaIssuersChainLength.fileKey, maxCaIssuersChainLength);
+    this.setConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersChainLength, String.valueOf(maxCaIssuersChainLength));
+  }
+
+  /**
+   * Get the maximum number of issuer certificates that are fetched from AIA one after another when building a
+   * certificate chain.
+   * If not set, then the default value of 5 is returned.
+   *
+   * @return maximum number of issuer certificates fetched from AIA one after another, zero if unlimited
+   */
+  public int getAiaMaxCaIssuersChainLength() {
+    Integer maxCaIssuersChainLength = this.getConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersChainLength, Integer.class);
+    return (maxCaIssuersChainLength != null) ? maxCaIssuersChainLength : DEFAULT_AIA_MAX_CA_ISSUERS_CHAIN_LENGTH;
   }
 
   /**
@@ -2562,6 +2604,8 @@ public class Configuration implements Serializable {
         ConfigurationParameter.AiaTotalTimeoutInMillis, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile(ConfigurationParameter.AiaMaxCaIssuersUrls.fileKey,
         ConfigurationParameter.AiaMaxCaIssuersUrls, this::isValidNonNegativeIntegerParameter);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaMaxCaIssuersChainLength.fileKey,
+        ConfigurationParameter.AiaMaxCaIssuersChainLength, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile("SIGN_OCSP_REQUESTS", ConfigurationParameter.SignOcspRequests);
     this.setConfigurationParameterFromFile(ConfigurationParameter.LotlTruststoreType);
     this.setConfigurationParameterFromFile("TSL_KEYSTORE_LOCATION", ConfigurationParameter.LotlTruststorePath);

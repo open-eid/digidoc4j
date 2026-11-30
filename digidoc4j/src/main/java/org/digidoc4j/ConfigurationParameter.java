@@ -22,6 +22,7 @@ public enum ConfigurationParameter {
   AiaMaxInputSizeInBytes("AIA_MAX_INPUT_SIZE_IN_BYTES"),
   AiaTotalTimeoutInMillis("AIA_TOTAL_TIMEOUT"),
   AiaMaxCaIssuersUrls("AIA_MAX_CA_ISSUERS_URLS"),
+  AiaMaxCaIssuersChainLength("AIA_MAX_CA_ISSUERS_CHAIN_LENGTH"),
   @Deprecated RevocationAndTimestampDeltaInMinutes,
   AllowedTimestampAndOCSPResponseDeltaInMinutes,
   SignatureProfile,
