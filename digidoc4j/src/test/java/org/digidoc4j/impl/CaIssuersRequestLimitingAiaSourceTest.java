@@ -31,9 +31,9 @@ import static org.digidoc4j.test.util.TestAiaCertificateUtil.createCertificate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class CaIssuersUrlLimitingAiaSourceTest {
+class CaIssuersRequestLimitingAiaSourceTest {
 
-  private final Logger logger = (Logger) LoggerFactory.getLogger(CaIssuersUrlLimitingAiaSource.class);
+  private final Logger logger = (Logger) LoggerFactory.getLogger(CaIssuersRequestLimitingAiaSource.class);
   private final ListAppender<ILoggingEvent> logAppender = new ListAppender<>();
   private final DataLoader dataLoader = Mockito.mock(DataLoader.class);
 
@@ -52,7 +52,7 @@ class CaIssuersUrlLimitingAiaSourceTest {
   void getCertificatesByAIA_moreDistinctUrlsThanLimit_triesOnlyFirstUrlsInOrderAndLogsWarning() {
     CertificateToken certificate = createCertificate(createCaIssuersUrls("http://aia.test/ca", 10));
 
-    Set<CertificateToken> issuers = new CaIssuersUrlLimitingAiaSource(dataLoader, 3).getCertificatesByAIA(certificate);
+    Set<CertificateToken> issuers = new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
 
     assertTrue(issuers.isEmpty());
     InOrder inOrder = Mockito.inOrder(dataLoader);
@@ -71,7 +71,7 @@ class CaIssuersUrlLimitingAiaSourceTest {
   void getCertificatesByAIA_fewerUrlsThanLimit_triesAllUrlsWithoutWarning() {
     CertificateToken certificate = createCertificate(createCaIssuersUrls("http://aia.test/ca", 2));
 
-    new CaIssuersUrlLimitingAiaSource(dataLoader, 3).getCertificatesByAIA(certificate);
+    new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
 
     Mockito.verify(dataLoader).get("http://aia.test/ca0.crt");
     Mockito.verify(dataLoader).get("http://aia.test/ca1.crt");
@@ -84,7 +84,7 @@ class CaIssuersUrlLimitingAiaSourceTest {
     CertificateToken certificate = createCertificate(
             "http://aia.test/a.crt", "http://aia.test/a.crt", "http://aia.test/a.crt", "http://aia.test/b.crt");
 
-    new CaIssuersUrlLimitingAiaSource(dataLoader, 3).getCertificatesByAIA(certificate);
+    new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
 
     InOrder inOrder = Mockito.inOrder(dataLoader);
     inOrder.verify(dataLoader).get("http://aia.test/a.crt");
@@ -97,7 +97,7 @@ class CaIssuersUrlLimitingAiaSourceTest {
   void getCertificatesByAIA_zeroLimit_triesAllUrlsWithoutWarning() {
     CertificateToken certificate = createCertificate(createCaIssuersUrls("http://aia.test/ca", 10));
 
-    new CaIssuersUrlLimitingAiaSource(dataLoader, 0).getCertificatesByAIA(certificate);
+    new CaIssuersRequestLimitingAiaSource(dataLoader, 0, 0).getCertificatesByAIA(certificate);
 
     Mockito.verify(dataLoader, Mockito.times(10)).get(Mockito.anyString());
     Mockito.verifyNoMoreInteractions(dataLoader);
@@ -110,10 +110,52 @@ class CaIssuersUrlLimitingAiaSourceTest {
     CertificateToken certificate = createCertificate(createCaIssuersUrls("http://aia.test/ca", 3));
     Mockito.doReturn(issuer.getEncoded()).when(dataLoader).get("http://aia.test/ca0.crt");
 
-    Set<CertificateToken> issuers = new CaIssuersUrlLimitingAiaSource(dataLoader, 3).getCertificatesByAIA(certificate);
+    Set<CertificateToken> issuers = new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
 
     assertEquals(Collections.singleton(issuer), issuers);
     Mockito.verify(dataLoader).get("http://aia.test/ca0.crt");
     Mockito.verifyNoMoreInteractions(dataLoader);
+  }
+
+  @Test
+  void getCertificatesByAIA_totalTimeExceeded_triesNoFurtherUrlsAndLogsWarning() {
+    mockFailingDataLoader(600);
+    CertificateToken firstCertificate = createCertificate(createCaIssuersUrls("http://aia.test/first", 3));
+    CertificateToken secondCertificate = createCertificate(createCaIssuersUrls("http://aia.test/second", 3));
+    CaIssuersRequestLimitingAiaSource aiaSource = new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 1000);
+
+    assertTrue(aiaSource.getCertificatesByAIA(firstCertificate).isEmpty());
+    assertTrue(aiaSource.getCertificatesByAIA(secondCertificate).isEmpty());
+
+    // The second request exceeds the limit, so neither the rest of the URLs of the first certificate nor any URL of
+    // the second certificate is tried
+    Mockito.verify(dataLoader).get("http://aia.test/first0.crt");
+    Mockito.verify(dataLoader).get("http://aia.test/first1.crt");
+    Mockito.verifyNoMoreInteractions(dataLoader);
+    assertEquals(1, logAppender.list.size());
+    ILoggingEvent warning = logAppender.list.get(0);
+    assertEquals(Level.WARN, warning.getLevel());
+    assertEquals("Issuer of the certificate with DSS ID <" + secondCertificate.getDSSIdAsString() + "> will not be" +
+            " fetched from AIA: the limit of 1000 ms for the total time of CA issuers requests has been exceeded",
+            warning.getFormattedMessage());
+  }
+
+  @Test
+  void getCertificatesByAIA_zeroTotalTime_triesAllUrlsWithoutWarning() {
+    mockFailingDataLoader(20);
+    CertificateToken certificate = createCertificate(createCaIssuersUrls("http://aia.test/ca", 3));
+
+    new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
+
+    Mockito.verify(dataLoader, Mockito.times(3)).get(Mockito.anyString());
+    Mockito.verifyNoMoreInteractions(dataLoader);
+    assertTrue(logAppender.list.isEmpty());
+  }
+
+  private void mockFailingDataLoader(long delayInMillis) {
+    Mockito.doAnswer(invocation -> {
+      Thread.sleep(delayInMillis);
+      return null;
+    }).when(dataLoader).get(Mockito.anyString());
   }
 }

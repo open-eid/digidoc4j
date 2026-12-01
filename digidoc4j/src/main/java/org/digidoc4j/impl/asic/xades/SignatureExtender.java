@@ -66,7 +66,6 @@ public class SignatureExtender {
 
   private void prepareExtendingFacade() {
     extendingFacade.setCertificateSource(configuration.getTSL());
-    extendingFacade.setAiaSource(new AiaSourceFactory(configuration).create());
     extendingFacade.setOcspSource(new ExtendingOcspSourceFactory(configuration).create());
     Optional.ofNullable(configuration.getArchiveTimestampDigestAlgorithm())
             .ifPresent(extendingFacade::setArchiveTimestampDigestAlgorithm);
@@ -83,6 +82,9 @@ public class SignatureExtender {
       intermediateProfiles.remove(signature.getProfile());
     }
 
+    // Each signature gets its own AIA source, so that the CA issuers requests of one signature cannot use up the time
+    // limit of another
+    extendingFacade.setAiaSource(new AiaSourceFactory(configuration).create());
     DSSDocument signatureDocument = ((AsicSignature) signature).getSignatureDocument();
     for (SignatureProfile intermediateProfile : intermediateProfiles) {
       prepareExtendingFacade(intermediateProfile);

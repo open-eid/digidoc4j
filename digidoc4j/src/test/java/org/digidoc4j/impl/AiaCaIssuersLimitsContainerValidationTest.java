@@ -107,6 +107,26 @@ class AiaCaIssuersLimitsContainerValidationTest extends AbstractTest {
     wireMock.verify(exactly(5), getRequestedFor(urlPathMatching("/aia/.*")));
   }
 
+  @Test
+  void validate_caIssuersRequestsSlowerThanTotalTimeLimit_stopsRequestsWhenTotalTimeIsExceeded() throws Exception {
+    wireMock.stubFor(get(urlPathMatching("/aia/.*")).willReturn(aResponse().withStatus(404).withFixedDelay(1000)));
+    // The delay is a lower bound of the request time, so two requests always use up the limit, and the first request
+    // alone uses it up only if it is slower than twice the delay
+    configuration.setAiaMaxCaIssuersTotalTime(2000);
+    Container container = createNonEmptyContainerByConfiguration();
+    signWithCertificateWithCaIssuersUrls(container, wireMock.baseUrl() + "/aia/ca", 3);
+    Container reopenedContainer = reopen(container);
+    wireMock.resetRequests();
+
+    ContainerValidationResult validationResult = reopenedContainer.validate();
+
+    assertFalse(validationResult.isValid());
+    // After the first request the limit is not yet exceeded, after the second one it is
+    wireMock.verify(exactly(1), getRequestedFor(urlPathEqualTo("/aia/ca0.crt")));
+    wireMock.verify(exactly(1), getRequestedFor(urlPathEqualTo("/aia/ca1.crt")));
+    wireMock.verify(exactly(2), getRequestedFor(urlPathMatching("/aia/.*")));
+  }
+
   @Override
   protected void before() {
     configuration = Configuration.of(Configuration.Mode.TEST);

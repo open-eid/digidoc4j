@@ -45,15 +45,16 @@ public class AiaSourceFactory implements AIASourceFactory {
       return limitCaIssuersChainLength(createCaIssuersLimitingAiaSource(configuration.getAiaDataLoaderFactory().create()));
     } else {
       logger.debug("Creating AIA source with CA issuers limits and default AIA data loader");
-      CaIssuersUrlLimitingAiaSource aiaSource = createCaIssuersLimitingAiaSource(createDefaultAiaDataLoader());
+      CaIssuersRequestLimitingAiaSource aiaSource = createCaIssuersLimitingAiaSource(createDefaultAiaDataLoader());
       // The default AIA data loader supports no other protocols, so their URLs must not use up the limit of URLs
       aiaSource.setAcceptedProtocols(Arrays.asList(Protocol.HTTP, Protocol.HTTPS));
       return limitCaIssuersChainLength(aiaSource);
     }
   }
 
-  private CaIssuersUrlLimitingAiaSource createCaIssuersLimitingAiaSource(DataLoader dataLoader) {
-    return new CaIssuersUrlLimitingAiaSource(dataLoader, configuration.getAiaMaxCaIssuersUrls());
+  private CaIssuersRequestLimitingAiaSource createCaIssuersLimitingAiaSource(DataLoader dataLoader) {
+    return new CaIssuersRequestLimitingAiaSource(dataLoader, configuration.getAiaMaxCaIssuersUrls(),
+            configuration.getAiaMaxCaIssuersTotalTime());
   }
 
   private AIASource limitCaIssuersChainLength(AIASource aiaSource) {

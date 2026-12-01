@@ -59,6 +59,7 @@ public class SignatureExtendingValidator {
   private static final Logger logger = LoggerFactory.getLogger(SignatureExtendingValidator.class);
   private static final Map<SignatureProfile, Set<SignatureProfile>> possibleExtensions = new HashMap<>(6);
 
+  private final Configuration configuration;
   private final CertificateVerifier certificateVerifier;
   private final List<DSSDocument> detachedContentList;
 
@@ -86,10 +87,10 @@ public class SignatureExtendingValidator {
     }
     detachedContentList = detachedContentCreator.getDetachedContentList();
 
+    this.configuration = configuration;
     certificateVerifier = new SKCommonCertificateVerifier();
     certificateVerifier.setCrlSource(null); //Disable CRL checks
     certificateVerifier.setTrustedCertSources(configuration.getTSL());
-    certificateVerifier.setAIASource(new AiaSourceFactory(configuration).create());
   }
 
   /**
@@ -142,6 +143,9 @@ public class SignatureExtendingValidator {
     AsicSignature asicSignature = (AsicSignature) signature;
     DSSDocument signatureDocument = asicSignature.getSignatureDocument();
     XAdESSignature dssSignature = asicSignature.getOrigin().getDssSignature();
+    // Each signature gets its own AIA source, so that the CA issuers requests of one signature cannot use up the time
+    // limit of another
+    certificateVerifier.setAIASource(new AiaSourceFactory(configuration).create());
     assertSignatureValid(dssSignature, signatureDocument);
     assertSignatureIntact(dssSignature);
   }

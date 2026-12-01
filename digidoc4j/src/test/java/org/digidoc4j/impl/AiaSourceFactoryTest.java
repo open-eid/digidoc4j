@@ -128,6 +128,26 @@ class AiaSourceFactoryTest extends AbstractTest {
   }
 
   @Test
+  void testAiaSourceWithCustomAiaDataLoaderFactoryStopsCaIssuersRequestsWhenTotalTimeIsExceeded() {
+    DataLoader mockDataLoader = Mockito.mock(DataLoader.class);
+    Mockito.doAnswer(invocation -> {
+      Thread.sleep(600);
+      return null;
+    }).when(mockDataLoader).get(Mockito.anyString());
+    DataLoaderFactory mockDataLoaderFactory = Mockito.mock(DataLoaderFactory.class);
+    Mockito.doReturn(mockDataLoader).when(mockDataLoaderFactory).create();
+    configuration.setAiaDataLoaderFactory(mockDataLoaderFactory);
+    configuration.setAiaMaxCaIssuersTotalTime(1000);
+    CertificateToken certificate = TestAiaCertificateUtil.createCertificate(
+            TestAiaCertificateUtil.createCaIssuersUrls("http://aia.test/ca", 3));
+
+    new AiaSourceFactory(configuration).create().getCertificatesByAIA(certificate);
+
+    Mockito.verify(mockDataLoader, Mockito.times(2)).get(Mockito.anyString());
+    Mockito.verifyNoMoreInteractions(mockDataLoader);
+  }
+
+  @Test
   void testDefaultAiaSourceDoesNotCountCaIssuersUrlsOfUnsupportedProtocols() {
     wireMock.stubFor(get(urlPathMatching("/aia/.*")).willReturn(aResponse().withStatus(404)));
     configuration.setAiaMaxCaIssuersUrls(3);

@@ -153,6 +153,9 @@ public abstract class AsicSignatureFinalizer extends SignatureFinalizer {
     initSigningFacade();
     facade.setCertificateSource(configuration.getTSL());
     facade.setOcspSource(new SigningOcspSourceFactory(configuration).create());
+    // A new AIA source for each finalization, so that a retried finalization starts with the full time limit of CA
+    // issuers requests
+    setCustomDataLoader();
   }
 
   private void validateDataFilesToSign(Collection<DataFile> dataFilesToSign) {
