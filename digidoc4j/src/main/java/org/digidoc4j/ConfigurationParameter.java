@@ -23,6 +23,7 @@ public enum ConfigurationParameter {
   AiaTotalTimeoutInMillis("AIA_TOTAL_TIMEOUT"),
   AiaMaxCaIssuersUrls("AIA_MAX_CA_ISSUERS_URLS"),
   AiaMaxCaIssuersChainLength("AIA_MAX_CA_ISSUERS_CHAIN_LENGTH"),
+  AiaMaxCaIssuersTotalTimeInMillis("AIA_MAX_CA_ISSUERS_TOTAL_TIME"),
   @Deprecated RevocationAndTimestampDeltaInMinutes,
   AllowedTimestampAndOCSPResponseDeltaInMinutes,
   SignatureProfile,

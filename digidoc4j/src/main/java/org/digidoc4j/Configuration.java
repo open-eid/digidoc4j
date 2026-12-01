@@ -148,6 +148,16 @@ import static java.util.Arrays.asList;
  * Applies whenever the AIA source is created by DigiDoc4J, i.e. has no effect if a custom AIA source factory is
  * configured.<br>
  * Default value: 5</li>
+ * <li>AIA_MAX_CA_ISSUERS_TOTAL_TIME: maximum total time (milliseconds) of all requests to CA issuers URLs made by a
+ * single AIA source. When creating, extending or validating XAdES signatures, a separate AIA source is used for each
+ * signature in each operation, together with its timestamps and counter-signatures; for PDF documents and timestamps of
+ * ASiC-S containers, a single AIA source is used for the whole document in each operation. When the limit is
+ * exceeded, no further CA issuers URLs are tried and a warning is logged. A request in progress is not aborted, so the
+ * total time may exceed the limit by the duration of one request. A value of zero means unlimited. Negative values
+ * are not allowed.
+ * Applies whenever the AIA source is created by DigiDoc4J, i.e. has no effect if a custom AIA source factory is
+ * configured.<br>
+ * Default value: 60000</li>
  * <li>DIGIDOC_FACTORY_IMPL: Factory implementation.<br>
  * Default value: {@value Constant.DDoc4J#FACTORY_IMPLEMENTATION}</li>
  * <li>DIGIDOC_DF_CACHE_DIR: Temporary directory to use. Default: uses system's default temporary directory</li>
@@ -237,6 +247,7 @@ public class Configuration implements Serializable {
   private static final int DEFAULT_AIA_TOTAL_TIMEOUT_IN_MILLIS = 10 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private static final int DEFAULT_AIA_MAX_CA_ISSUERS_URLS = 3;
   private static final int DEFAULT_AIA_MAX_CA_ISSUERS_CHAIN_LENGTH = 5;
+  private static final int DEFAULT_AIA_MAX_CA_ISSUERS_TOTAL_TIME_IN_MILLIS = 60 * Constant.ONE_SECOND_IN_MILLISECONDS;
   private final Mode mode;
   private transient ExecutorService threadExecutor;
   private TslManager tslManager;
@@ -1142,6 +1153,42 @@ public class Configuration implements Serializable {
   public int getAiaMaxCaIssuersChainLength() {
     Integer maxCaIssuersChainLength = this.getConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersChainLength, Integer.class);
     return (maxCaIssuersChainLength != null) ? maxCaIssuersChainLength : DEFAULT_AIA_MAX_CA_ISSUERS_CHAIN_LENGTH;
+  }
+
+  /**
+   * Set the maximum total time of all requests to CA issuers URLs made by a single AIA source. A value of zero means
+   * unlimited. Default value: 60000.
+   * <p>
+   * When creating, extending or validating XAdES signatures, a separate AIA source is used for each signature in each
+   * operation, together with its timestamps and counter-signatures, so the limit bounds the time spent on fetching
+   * issuer certificates from AIA for a single signature, regardless of how many certificate chains it contains, and the
+   * requests of one signature cannot use up the time of another. For PDF documents and timestamps of ASiC-S containers,
+   * a single AIA source is used for the whole document in each operation. When the limit is exceeded, no further CA
+   * issuers URLs are tried and a warning is logged. A request in progress is not aborted, so the total time may exceed
+   * the limit by the duration of one request.
+   * <p>
+   * Applies whenever the AIA source is created by DigiDoc4J. Has no effect if a custom AIA source factory is configured
+   * via {@link Configuration#setAiaSourceFactory(AIASourceFactory)}; in this case, limiting the AIA requests is the
+   * responsibility of the custom AIA source.
+   *
+   * @param maxCaIssuersTotalTimeMilliseconds maximum total time of requests to CA issuers URLs in milliseconds
+   * @throws ConfigurationException if the specified time is negative
+   */
+  public void setAiaMaxCaIssuersTotalTime(int maxCaIssuersTotalTimeMilliseconds) {
+    requireNonNegative(ConfigurationParameter.AiaMaxCaIssuersTotalTimeInMillis.fileKey, maxCaIssuersTotalTimeMilliseconds);
+    this.setConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersTotalTimeInMillis,
+            String.valueOf(maxCaIssuersTotalTimeMilliseconds));
+  }
+
+  /**
+   * Get the maximum total time of all requests to CA issuers URLs made by a single AIA source.
+   * If not set, then the default value of 60000 is returned.
+   *
+   * @return maximum total time of requests to CA issuers URLs in milliseconds, zero if unlimited
+   */
+  public int getAiaMaxCaIssuersTotalTime() {
+    Integer maxCaIssuersTotalTime = this.getConfigurationParameter(ConfigurationParameter.AiaMaxCaIssuersTotalTimeInMillis, Integer.class);
+    return (maxCaIssuersTotalTime != null) ? maxCaIssuersTotalTime : DEFAULT_AIA_MAX_CA_ISSUERS_TOTAL_TIME_IN_MILLIS;
   }
 
   /**
@@ -2606,6 +2653,8 @@ public class Configuration implements Serializable {
         ConfigurationParameter.AiaMaxCaIssuersUrls, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile(ConfigurationParameter.AiaMaxCaIssuersChainLength.fileKey,
         ConfigurationParameter.AiaMaxCaIssuersChainLength, this::isValidNonNegativeIntegerParameter);
+    this.setConfigurationParameterFromFile(ConfigurationParameter.AiaMaxCaIssuersTotalTimeInMillis.fileKey,
+        ConfigurationParameter.AiaMaxCaIssuersTotalTimeInMillis, this::isValidNonNegativeIntegerParameter);
     this.setConfigurationParameterFromFile("SIGN_OCSP_REQUESTS", ConfigurationParameter.SignOcspRequests);
     this.setConfigurationParameterFromFile(ConfigurationParameter.LotlTruststoreType);
     this.setConfigurationParameterFromFile("TSL_KEYSTORE_LOCATION", ConfigurationParameter.LotlTruststorePath);
