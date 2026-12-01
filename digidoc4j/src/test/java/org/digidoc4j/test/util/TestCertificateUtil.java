@@ -95,6 +95,10 @@ public final class TestCertificateUtil {
     return new AccessDescription(AccessDescription.id_ad_ocsp, new GeneralName(GeneralName.uniformResourceIdentifier, url));
   }
 
+  public static AccessDescription createCaIssuersUrlAccessDescription(String url) {
+    return new AccessDescription(AccessDescription.id_ad_caIssuers, new GeneralName(GeneralName.uniformResourceIdentifier, url));
+  }
+
   public static Extension createIdPkixOcspNocheckExtension(boolean critical) {
     try {
       return Extension.create(OCSPObjectIdentifiers.id_pkix_ocsp_nocheck, critical, DERNull.INSTANCE);

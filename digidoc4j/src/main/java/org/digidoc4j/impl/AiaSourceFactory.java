@@ -11,13 +11,15 @@
 package org.digidoc4j.impl;
 
 import eu.europa.esig.dss.spi.client.http.DataLoader;
+import eu.europa.esig.dss.spi.client.http.Protocol;
 import eu.europa.esig.dss.spi.x509.aia.AIASource;
-import eu.europa.esig.dss.spi.x509.aia.DefaultAIASource;
 import org.digidoc4j.AIASourceFactory;
 import org.digidoc4j.Configuration;
 import org.digidoc4j.Constant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Arrays;
 
 /**
  * Manages the creation of AIA sources.
@@ -38,16 +40,20 @@ public class AiaSourceFactory implements AIASourceFactory {
       logger.debug("Using custom AIA source factory provided by the configuration");
       return configuration.getAiaSourceFactory().create();
     } else if (configuration.getAiaDataLoaderFactory() != null) {
-      logger.debug("Creating DefaultAIASource using custom AIA data loader factory provided by configuration");
-      return wrapIntoDefaultAIASource(configuration.getAiaDataLoaderFactory().create());
+      logger.debug("Creating AIA source with CA issuers limits using custom AIA data loader factory provided by"
+                + " configuration");
+      return createCaIssuersLimitingAiaSource(configuration.getAiaDataLoaderFactory().create());
     } else {
-      logger.debug("Creating DefaultAIASource with default AIA data loader");
-      return wrapIntoDefaultAIASource(createDefaultAiaDataLoader());
+      logger.debug("Creating AIA source with CA issuers limits and default AIA data loader");
+      CaIssuersUrlLimitingAiaSource aiaSource = createCaIssuersLimitingAiaSource(createDefaultAiaDataLoader());
+      // The default AIA data loader supports no other protocols, so their URLs must not use up the limit of URLs
+      aiaSource.setAcceptedProtocols(Arrays.asList(Protocol.HTTP, Protocol.HTTPS));
+      return aiaSource;
     }
   }
 
-  private static AIASource wrapIntoDefaultAIASource(DataLoader dataLoader) {
-    return new DefaultAIASource(dataLoader);
+  private CaIssuersUrlLimitingAiaSource createCaIssuersLimitingAiaSource(DataLoader dataLoader) {
+    return new CaIssuersUrlLimitingAiaSource(dataLoader, configuration.getAiaMaxCaIssuersUrls());
   }
 
   private DataLoader createDefaultAiaDataLoader() {

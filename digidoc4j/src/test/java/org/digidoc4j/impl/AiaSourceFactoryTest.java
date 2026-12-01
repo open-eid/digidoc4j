@@ -10,26 +10,40 @@
 
 package org.digidoc4j.impl;
 
+import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import eu.europa.esig.dss.model.x509.CertificateToken;
 import eu.europa.esig.dss.spi.client.http.DataLoader;
 import eu.europa.esig.dss.spi.x509.aia.AIASource;
-import eu.europa.esig.dss.spi.x509.aia.DefaultAIASource;
 import org.digidoc4j.AIASourceFactory;
 import org.digidoc4j.AbstractTest;
 import org.digidoc4j.Configuration;
 import org.digidoc4j.DataLoaderFactory;
+import org.digidoc4j.test.util.TestAiaCertificateUtil;
 import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.mockito.Mockito;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.exactly;
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlPathMatching;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 class AiaSourceFactoryTest extends AbstractTest {
 
+  @RegisterExtension
+  static WireMockExtension wireMock = WireMockExtension.newInstance()
+          .options(WireMockConfiguration.wireMockConfig().dynamicPort())
+          .build();
+
   @Test
   void testDefaultAiaSourceCreatedWhenNoCustomDataLoaderFactoryConfigured() {
     AIASource aiaSource = new AiaSourceFactory(configuration).create();
-    MatcherAssert.assertThat(aiaSource, Matchers.instanceOf(DefaultAIASource.class));
+    MatcherAssert.assertThat(aiaSource, Matchers.instanceOf(CaIssuersUrlLimitingAiaSource.class));
     // It is currently not possible to access the data loader wrapped inside the DefaultAIASource
   }
 
@@ -71,10 +85,66 @@ class AiaSourceFactoryTest extends AbstractTest {
     configuration.setAiaDataLoaderFactory(mockDataLoaderFactory);
 
     AIASource aiaSource = new AiaSourceFactory(configuration).create();
-    MatcherAssert.assertThat(aiaSource, Matchers.instanceOf(DefaultAIASource.class));
+    MatcherAssert.assertThat(aiaSource, Matchers.instanceOf(CaIssuersUrlLimitingAiaSource.class));
     // It is currently not possible to access the data loader wrapped inside the DefaultAIASource
     Mockito.verify(mockDataLoaderFactory).create();
     Mockito.verifyNoMoreInteractions(mockDataLoaderFactory, mockDataLoader);
+  }
+
+  @Test
+  void testDefaultAiaSourceTriesAtMostConfiguredNumberOfCaIssuersUrls() {
+    wireMock.stubFor(get(urlPathMatching("/aia/.*")).willReturn(aResponse().withStatus(404)));
+    configuration.setAiaMaxCaIssuersUrls(2);
+    CertificateToken certificate = TestAiaCertificateUtil.createCertificate(
+            TestAiaCertificateUtil.createCaIssuersUrls(wireMock.baseUrl() + "/aia/ca", 5));
+
+    new AiaSourceFactory(configuration).create().getCertificatesByAIA(certificate);
+
+    wireMock.verify(exactly(2), getRequestedFor(urlPathMatching("/aia/.*")));
+  }
+
+  @Test
+  void testAiaSourceWithCustomAiaDataLoaderFactoryTriesAtMostConfiguredNumberOfCaIssuersUrls() {
+    DataLoader mockDataLoader = Mockito.mock(DataLoader.class);
+    DataLoaderFactory mockDataLoaderFactory = Mockito.mock(DataLoaderFactory.class);
+    Mockito.doReturn(mockDataLoader).when(mockDataLoaderFactory).create();
+    configuration.setAiaDataLoaderFactory(mockDataLoaderFactory);
+    configuration.setAiaMaxCaIssuersUrls(2);
+    CertificateToken certificate = TestAiaCertificateUtil.createCertificate(
+            TestAiaCertificateUtil.createCaIssuersUrls("http://aia.test/ca", 5));
+
+    new AiaSourceFactory(configuration).create().getCertificatesByAIA(certificate);
+
+    Mockito.verify(mockDataLoader, Mockito.times(2)).get(Mockito.anyString());
+    Mockito.verifyNoMoreInteractions(mockDataLoader);
+  }
+
+  @Test
+  void testDefaultAiaSourceDoesNotCountCaIssuersUrlsOfUnsupportedProtocols() {
+    wireMock.stubFor(get(urlPathMatching("/aia/.*")).willReturn(aResponse().withStatus(404)));
+    configuration.setAiaMaxCaIssuersUrls(3);
+    CertificateToken certificate = TestAiaCertificateUtil.createCertificate(
+            "ldap://aia.test/ca0", "ldap://aia.test/ca1", "ldap://aia.test/ca2", wireMock.baseUrl() + "/aia/ca.crt");
+
+    new AiaSourceFactory(configuration).create().getCertificatesByAIA(certificate);
+
+    wireMock.verify(exactly(1), getRequestedFor(urlPathMatching("/aia/.*")));
+  }
+
+  @Test
+  void testAiaSourceWithCustomAiaDataLoaderFactoryTriesCaIssuersUrlsOfAllProtocols() {
+    DataLoader mockDataLoader = Mockito.mock(DataLoader.class);
+    DataLoaderFactory mockDataLoaderFactory = Mockito.mock(DataLoaderFactory.class);
+    Mockito.doReturn(mockDataLoader).when(mockDataLoaderFactory).create();
+    configuration.setAiaDataLoaderFactory(mockDataLoaderFactory);
+    CertificateToken certificate = TestAiaCertificateUtil.createCertificate(
+            "ldap://aia.test/ca", "http://aia.test/ca.crt");
+
+    new AiaSourceFactory(configuration).create().getCertificatesByAIA(certificate);
+
+    Mockito.verify(mockDataLoader).get("ldap://aia.test/ca");
+    Mockito.verify(mockDataLoader).get("http://aia.test/ca.crt");
+    Mockito.verifyNoMoreInteractions(mockDataLoader);
   }
 
   @Override
