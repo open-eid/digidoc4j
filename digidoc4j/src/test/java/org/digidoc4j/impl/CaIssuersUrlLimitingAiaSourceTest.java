@@ -116,5 +116,4 @@ class CaIssuersUrlLimitingAiaSourceTest {
     Mockito.verify(dataLoader).get("http://aia.test/ca0.crt");
     Mockito.verifyNoMoreInteractions(dataLoader);
   }
-
 }
