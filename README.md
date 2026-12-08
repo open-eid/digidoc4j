@@ -87,7 +87,6 @@ The support for creating BDOC-specific **time-mark** signatures was removed sinc
     [here](https://github.com/open-eid/digidoc4j/wiki/Examples-of-using-it#using-configuration))
   * AIA (Authority Information Access) CA issuers - missing certificates of certificate chains downloaded from the URLs
     referred to in existing certificates
-  * Signature Policy documents, if applicable (e.g. https://www.sk.ee/repository/bdoc-spec21.pdf)
 
 ## Maven
 You can use the library as a Maven dependency from the Maven Central (http://mvnrepository.com/artifact/org.digidoc4j/digidoc4j)
