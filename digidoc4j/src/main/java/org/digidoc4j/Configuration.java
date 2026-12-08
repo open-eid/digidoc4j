@@ -711,6 +711,11 @@ public class Configuration implements Serializable {
 
   /**
    * Set a data loader factory that manages the creation of custom data loaders for accessing AIA certificate sources.
+   * <p>
+   * The limits of the number of CA issuers URLs, the chain length and the total time of CA issuers requests still
+   * apply. The connection, socket and total timeouts, the maximum response size and the restriction to HTTP and HTTPS
+   * URLs are the responsibility of the custom data loader.
+   *
    * @param aiaDataLoaderFactory AIA data loader factory.
    *
    * @deprecated Prefer to use {@link #setAiaSourceFactory(AIASourceFactory)} and
@@ -737,6 +742,10 @@ public class Configuration implements Serializable {
 
   /**
    * Set an AIA source factory that manages the creation of custom AIA sources.
+   * <p>
+   * The AIA limits of this configuration (the {@code AIA_*} timeout, size and CA issuers parameters) do not apply to a
+   * custom AIA source; limiting the AIA requests is the responsibility of the custom AIA source.
+   *
    * @param aiaSourceFactory AIA source factory
    */
   public void setAiaSourceFactory(AIASourceFactory aiaSourceFactory) {
