@@ -1,6 +1,42 @@
 DigiDoc4J Java library release notes
 ------------------------------------
 
+Release 6.2.1
+-------------
+Summary of the major changes since 6.2.0
+----------------------------------------
+* Limits for fetching certificates from AIA (Authority Information Access) CA issuers URLs, configurable via
+  Configuration or YAML (see Configuration javadoc):
+  - AIA_CONNECTION_TIMEOUT (default 5000 ms), AIA_SOCKET_TIMEOUT (default 5000 ms)
+  - AIA_TOTAL_TIMEOUT: maximum total time of a single request, including redirects (default 10000 ms)
+  - AIA_MAX_INPUT_SIZE_IN_BYTES: maximum response size (default 1048576 bytes)
+  - AIA_MAX_CA_ISSUERS_URLS: CA issuers URLs tried per certificate (default 3)
+  - AIA_MAX_CA_ISSUERS_CHAIN_LENGTH: issuer certificates fetched one after another (default 5)
+  - AIA_MAX_CA_ISSUERS_TOTAL_TIME: total time of CA issuers requests per signature (default 60000 ms)
+  - A value of 0 means unlimited; negative values are rejected with ConfigurationException
+  - Response headers are limited to 100 lines of up to 8192 characters each
+  - Resolving the host name of an AIA URL counts toward the AIA time limits, but a host name lookup in progress
+    cannot be aborted: its duration is bounded only by the DNS resolver settings of the operating system
+* AIA requests no longer use CONNECTION_TIMEOUT and SOCKET_TIMEOUT (default 60 s); these now apply to TSL loading only
+* The default AIA data loader is based on Apache HttpClient 5. HTTPS requests to AIA URLs use SSLContext.getDefault();
+  HttpsURLConnection.setDefaultSSLSocketFactory(...) and setDefaultHostnameVerifier(...) no longer affect them.
+  Proxy and TLS system properties (e.g. javax.net.ssl.trustStore) still apply
+* With a custom AIA source factory (Configuration.setAiaSourceFactory), none of the AIA limits apply. With a custom
+  (deprecated) AIA data loader factory, only AIA_MAX_CA_ISSUERS_URLS, AIA_MAX_CA_ISSUERS_CHAIN_LENGTH and
+  AIA_MAX_CA_ISSUERS_TOTAL_TIME apply
+* Signature policy documents of PAdES signatures are no longer downloaded during validation. A PAdES signature with
+  an explicit signature policy that DigiDoc4j does not hold locally gets the error "The signature policy is not
+  available!" and is not valid. XAdES signatures already worked this way
+* Updated dependencies
+
+Known issues
+------------
+* Currently used version of the underlying DSS library is not compatible with BouncyCastle version 1.85:
+  the changes introduced in BouncyCastle 1.85 break PAdES validation (the immediate symptom is false positives in case of validating invalid PAdES containers)
+* We have noticed a slight increase in TSL loading times due to pivot LOTL support
+* We have noticed a decrease in performance with the introduction of properly accessing AIA certificate resources
+* Opening a container that contains signatures, triggers TSL loading (TSL lazy loading does not work as expected)
+
 Release 6.2.0
 -------------
 Summary of the major changes since 6.1.1
