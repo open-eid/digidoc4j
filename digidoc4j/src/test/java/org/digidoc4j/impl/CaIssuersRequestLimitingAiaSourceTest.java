@@ -16,19 +16,24 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import eu.europa.esig.dss.model.x509.CertificateToken;
 import eu.europa.esig.dss.spi.client.http.DataLoader;
+import eu.europa.esig.dss.spi.exception.DSSExternalResourceException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Set;
 
 import static org.digidoc4j.test.util.TestAiaCertificateUtil.createCaIssuersUrls;
 import static org.digidoc4j.test.util.TestAiaCertificateUtil.createCertificate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CaIssuersRequestLimitingAiaSourceTest {
@@ -118,6 +123,40 @@ class CaIssuersRequestLimitingAiaSourceTest {
   }
 
   @Test
+  void getCertificatesByAIA_firstUrlReturnsNothing_triesNextUrlUntilOneSucceeds() {
+    Mockito.doReturn(null).when(dataLoader).get("http://aia.test/ca0.crt");
+
+    verifyNextUrlIsTriedUntilOneSucceeds("http://aia.test/ca0.crt");
+  }
+
+  @Test
+  void getCertificatesByAIA_firstUrlRequestFails_triesNextUrlUntilOneSucceeds() {
+    Mockito.doThrow(new DSSExternalResourceException("HTTP 404")).when(dataLoader).get("http://aia.test/ca0.crt");
+
+    verifyNextUrlIsTriedUntilOneSucceeds("http://aia.test/ca0.crt");
+  }
+
+  @Test
+  void getCertificatesByAIA_firstUrlReturnsNoCertificate_triesNextUrlUntilOneSucceeds() {
+    Mockito.doReturn("<html>Not found</html>".getBytes(StandardCharsets.UTF_8))
+            .when(dataLoader).get("http://aia.test/ca0.crt");
+
+    verifyNextUrlIsTriedUntilOneSucceeds("http://aia.test/ca0.crt");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"http://aia.test:bad/ca0.crt", "http://aia^test/ca0.crt"})
+  void getCertificatesByAIA_firstUrlIsInvalid_triesNextUrlUntilOneSucceeds(String invalidUrl) {
+    // The default AIA data loader rejects the URL before resolving the host name or connecting
+    IllegalStateException exception = assertThrows(IllegalStateException.class,
+            () -> new SimpleHttpGetDataLoader().get(invalidUrl));
+    assertEquals("Invalid URL: " + invalidUrl, exception.getMessage());
+    Mockito.doAnswer(invocation -> new SimpleHttpGetDataLoader().get(invalidUrl)).when(dataLoader).get(invalidUrl);
+
+    verifyNextUrlIsTriedUntilOneSucceeds(invalidUrl);
+  }
+
+  @Test
   void getCertificatesByAIA_totalTimeExceeded_triesNoFurtherUrlsAndLogsWarning() {
     mockFailingDataLoader(600);
     CertificateToken firstCertificate = createCertificate(createCaIssuersUrls("http://aia.test/first", 3));
@@ -148,6 +187,25 @@ class CaIssuersRequestLimitingAiaSourceTest {
     new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
 
     Mockito.verify(dataLoader, Mockito.times(3)).get(Mockito.anyString());
+    Mockito.verifyNoMoreInteractions(dataLoader);
+    assertTrue(logAppender.list.isEmpty());
+  }
+
+  /**
+   * Verifies that when the first CA issuers URL fails, the second one, which returns the issuer, is tried, and the
+   * third one is not.
+   */
+  private void verifyNextUrlIsTriedUntilOneSucceeds(String failingUrl) {
+    CertificateToken issuer = createCertificate();
+    CertificateToken certificate = createCertificate(failingUrl, "http://aia.test/ca1.crt", "http://aia.test/ca2.crt");
+    Mockito.doReturn(issuer.getEncoded()).when(dataLoader).get("http://aia.test/ca1.crt");
+
+    Set<CertificateToken> issuers = new CaIssuersRequestLimitingAiaSource(dataLoader, 3, 0).getCertificatesByAIA(certificate);
+
+    assertEquals(Collections.singleton(issuer), issuers);
+    InOrder inOrder = Mockito.inOrder(dataLoader);
+    inOrder.verify(dataLoader).get(failingUrl);
+    inOrder.verify(dataLoader).get("http://aia.test/ca1.crt");
     Mockito.verifyNoMoreInteractions(dataLoader);
     assertTrue(logAppender.list.isEmpty());
   }

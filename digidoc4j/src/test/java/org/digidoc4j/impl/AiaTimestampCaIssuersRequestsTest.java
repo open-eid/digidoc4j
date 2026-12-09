@@ -13,14 +13,9 @@ package org.digidoc4j.impl;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import eu.europa.esig.dss.enumerations.DigestAlgorithm;
-import eu.europa.esig.dss.enumerations.EncryptionAlgorithm;
 import eu.europa.esig.dss.model.x509.CertificateToken;
 import eu.europa.esig.dss.spi.x509.tsp.KeyEntityTSPSource;
-import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.asn1.x509.AccessDescription;
-import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
-import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.digidoc4j.AbstractTest;
 import org.digidoc4j.Configuration;
 import org.digidoc4j.Container;
@@ -31,7 +26,6 @@ import org.digidoc4j.Signature;
 import org.digidoc4j.SignatureProfile;
 import org.digidoc4j.test.TestSignatureToken;
 import org.digidoc4j.test.util.TestAiaCertificateUtil;
-import org.digidoc4j.test.util.TestCertificateUtil;
 import org.digidoc4j.test.util.TestKeyPairUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -44,13 +38,7 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.security.PrivateKey;
-import java.security.Security;
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
-import java.util.Arrays;
 import java.util.Base64;
-import java.util.Collections;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -167,27 +155,8 @@ class AiaTimestampCaIssuersRequestsTest extends AbstractTest {
   }
 
   private static byte[] createTimestamp(String caIssuersUrlPrefix) throws Exception {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-      Security.addProvider(new BouncyCastleProvider());
-    }
-    AsymmetricCipherKeyPair tsaKeyPair = TestKeyPairUtil.generateEcKeyPair(EC_CURVE_NAME);
-    PrivateKey tsaIssuerPrivateKey = TestKeyPairUtil.toPrivateKey(TestKeyPairUtil.generateEcKeyPair(EC_CURVE_NAME).getPrivate());
-    Instant now = Instant.now();
-    AccessDescription[] caIssuersUrls = Arrays.stream(TestAiaCertificateUtil.createCaIssuersUrls(caIssuersUrlPrefix, 3))
-            .map(TestCertificateUtil::createCaIssuersUrlAccessDescription)
-            .toArray(AccessDescription[]::new);
-    CertificateToken tsaCertificate = new CertificateToken(TestCertificateUtil.toX509Certificate(
-            TestCertificateUtil.createX509v3CertificateBuilder(
-                            new X500Name("CN=AIA test TSA issuer"), null, now.minus(1, ChronoUnit.DAYS),
-                            now.plus(1, ChronoUnit.DAYS), new X500Name("CN=AIA test TSA"),
-                            TestKeyPairUtil.toPublicKey(tsaKeyPair.getPublic()))
-                    .addExtension(TestCertificateUtil.createExtendedKeyUsageExtension(true, KeyPurposeId.id_kp_timeStamping))
-                    .addExtension(TestCertificateUtil.createAuthorityInfoAccessExtension(false, caIssuersUrls))
-                    .build(TestCertificateUtil.createCertificateSigner(tsaIssuerPrivateKey, "SHA256withECDSA"))));
-    KeyEntityTSPSource tspSource = new KeyEntityTSPSource(TestKeyPairUtil.toPrivateKey(tsaKeyPair.getPrivate()),
-            tsaCertificate, Collections.singletonList(tsaCertificate));
-    tspSource.setEncryptionAlgorithm(EncryptionAlgorithm.ECDSA);
-    tspSource.setTsaPolicy("1.2.3.4");
+    KeyEntityTSPSource tspSource = TestAiaCertificateUtil.createTspSource(
+            TestAiaCertificateUtil.createCaIssuersUrls(caIssuersUrlPrefix, 3));
     byte[] digest = DigestAlgorithm.SHA256.getMessageDigest().digest(new byte[] {1});
     return tspSource.getTimeStampResponse(DigestAlgorithm.SHA256, digest).getBytes();
   }

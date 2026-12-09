@@ -10,9 +10,12 @@
 
 package org.digidoc4j.test.util;
 
+import eu.europa.esig.dss.enumerations.EncryptionAlgorithm;
 import eu.europa.esig.dss.model.x509.CertificateToken;
+import eu.europa.esig.dss.spi.x509.tsp.KeyEntityTSPSource;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.AccessDescription;
+import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.bouncycastle.cert.CertIOException;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
@@ -23,6 +26,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -59,25 +63,30 @@ public final class TestAiaCertificateUtil {
   public static CertificateToken createCertificate(
           AsymmetricCipherKeyPair keyPair, AsymmetricCipherKeyPair issuerKeyPair, String... caIssuersUrls
   ) {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-      Security.addProvider(new BouncyCastleProvider());
+    return sign(createCertificateBuilder(null, new X500Name("CN=AIA test certificate"), keyPair, caIssuersUrls),
+            issuerKeyPair);
+  }
+
+  /**
+   * Creates a TSP source of a self-made TSA whose certificate has the given CA issuers URLs in its AIA extension and is
+   * issued by an issuer that is not available.
+   */
+  public static KeyEntityTSPSource createTspSource(String... caIssuersUrls) {
+    AsymmetricCipherKeyPair tsaKeyPair = TestKeyPairUtil.generateEcKeyPair(EC_CURVE_NAME);
+    JcaX509v3CertificateBuilder certificateBuilder = createCertificateBuilder(
+            new X500Name("CN=AIA test TSA issuer"), new X500Name("CN=AIA test TSA"), tsaKeyPair, caIssuersUrls);
+    try {
+      certificateBuilder.addExtension(
+              TestCertificateUtil.createExtendedKeyUsageExtension(true, KeyPurposeId.id_kp_timeStamping));
+    } catch (CertIOException e) {
+      throw new IllegalStateException("Failed to add extended key usage extension", e);
     }
-    Instant now = Instant.now();
-    JcaX509v3CertificateBuilder certificateBuilder = TestCertificateUtil.createX509v3CertificateBuilder(
-            null, null, now.minus(1, ChronoUnit.DAYS), now.plus(1, ChronoUnit.DAYS),
-            new X500Name("CN=AIA test certificate"), TestKeyPairUtil.toPublicKey(keyPair.getPublic()));
-    if (caIssuersUrls.length > 0) {
-      AccessDescription[] accessDescriptions = Arrays.stream(caIssuersUrls)
-              .map(TestCertificateUtil::createCaIssuersUrlAccessDescription)
-              .toArray(AccessDescription[]::new);
-      try {
-        certificateBuilder.addExtension(TestCertificateUtil.createAuthorityInfoAccessExtension(false, accessDescriptions));
-      } catch (CertIOException e) {
-        throw new IllegalStateException("Failed to add AIA extension", e);
-      }
-    }
-    return new CertificateToken(TestCertificateUtil.toX509Certificate(certificateBuilder.build(
-            TestCertificateUtil.createCertificateSigner(TestKeyPairUtil.toPrivateKey(issuerKeyPair.getPrivate()), "SHA256withECDSA"))));
+    CertificateToken tsaCertificate = sign(certificateBuilder, TestKeyPairUtil.generateEcKeyPair(EC_CURVE_NAME));
+    KeyEntityTSPSource tspSource = new KeyEntityTSPSource(TestKeyPairUtil.toPrivateKey(tsaKeyPair.getPrivate()),
+            tsaCertificate, Collections.singletonList(tsaCertificate));
+    tspSource.setEncryptionAlgorithm(EncryptionAlgorithm.ECDSA);
+    tspSource.setTsaPolicy("1.2.3.4");
+    return tspSource;
   }
 
   /**
@@ -106,6 +115,34 @@ public final class TestAiaCertificateUtil {
     }
     chain.add(createCertificate(keyPairs.get(length - 1), keyPairs.get(length - 1)));
     return chain;
+  }
+
+  private static JcaX509v3CertificateBuilder createCertificateBuilder(
+          X500Name issuer, X500Name subject, AsymmetricCipherKeyPair keyPair, String... caIssuersUrls
+  ) {
+    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+      Security.addProvider(new BouncyCastleProvider());
+    }
+    Instant now = Instant.now();
+    JcaX509v3CertificateBuilder certificateBuilder = TestCertificateUtil.createX509v3CertificateBuilder(
+            issuer, null, now.minus(1, ChronoUnit.DAYS), now.plus(1, ChronoUnit.DAYS),
+            subject, TestKeyPairUtil.toPublicKey(keyPair.getPublic()));
+    if (caIssuersUrls.length > 0) {
+      AccessDescription[] accessDescriptions = Arrays.stream(caIssuersUrls)
+              .map(TestCertificateUtil::createCaIssuersUrlAccessDescription)
+              .toArray(AccessDescription[]::new);
+      try {
+        certificateBuilder.addExtension(TestCertificateUtil.createAuthorityInfoAccessExtension(false, accessDescriptions));
+      } catch (CertIOException e) {
+        throw new IllegalStateException("Failed to add AIA extension", e);
+      }
+    }
+    return certificateBuilder;
+  }
+
+  private static CertificateToken sign(JcaX509v3CertificateBuilder certificateBuilder, AsymmetricCipherKeyPair issuerKeyPair) {
+    return new CertificateToken(TestCertificateUtil.toX509Certificate(certificateBuilder.build(
+            TestCertificateUtil.createCertificateSigner(TestKeyPairUtil.toPrivateKey(issuerKeyPair.getPrivate()), "SHA256withECDSA"))));
   }
 
   private TestAiaCertificateUtil() {}
