@@ -24,9 +24,9 @@ Summary of the major changes since 6.2.0
 * With a custom AIA source factory (Configuration.setAiaSourceFactory), none of the AIA limits apply. With a custom
   (deprecated) AIA data loader factory, only AIA_MAX_CA_ISSUERS_URLS, AIA_MAX_CA_ISSUERS_CHAIN_LENGTH and
   AIA_MAX_CA_ISSUERS_TOTAL_TIME apply
-* Signature policy documents of PAdES signatures are no longer downloaded during validation. A PAdES signature with
-  an explicit signature policy that DigiDoc4j does not hold locally gets the error "The signature policy is not
-  available!" and is not valid. XAdES signatures already worked this way
+* Signature policy documents are not retrieved during validation. For PAdES signatures, DigiDoc4j now also sets a
+  signature policy provider without a data loader, so this does not depend on the default behavior of DSS. The DSS
+  version used by 6.2.0 does not retrieve the policy document either. XAdES validation already uses such a provider
 * Updated dependencies
 
 Known issues
